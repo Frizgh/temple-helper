@@ -80,6 +80,22 @@ class AdvisorTest(unittest.TestCase):
     def test_cells_outside_board_are_illegal(self):
         self.assertFalse(R.can_place({L.ENTRY: P}, (4, 9), S))
 
+    def test_road_must_face_existing_road(self):
+        grid = {L.ENTRY: P}
+        self.assertTrue(R.can_place(grid, (4, 7), "path:LL+UR"))    # выход вниз-влево смотрит на вход
+        self.assertFalse(R.can_place(grid, (4, 7), "path:UL+UR"))
+        self.assertTrue(R.can_place(grid | {(4, 7): P}, (5, 7), S))  # комнате стена не мешает
+
+    def test_road_card_is_chosen_by_shape(self):
+        # из (4, 8) вверх нужен выход LL, дальше вправо — UL
+        adv = self.a.advise({L.ENTRY: P}, ["path:UL+LR", "path:UR+LL", P])
+        self.assertEqual([(m.card, m.cell) for m in adv.moves], [(1, (4, 7)), (0, (5, 7)), (2, (6, 7))])
+
+    def test_useless_corner_is_not_forced(self):
+        adv = self.a.advise({L.ENTRY: P}, ["path:UL+UR"])
+        self.assertTrue(all(R.can_place({L.ENTRY: P}, m.cell, m.kind) for m in adv.moves))
+        self.assertNotIn((4, 7), [m.cell for m in adv.moves])
+
     def test_snake_continues_if_architect_leaves(self):
         grid = ROAD | {(2, 2): R.ARCHITECT} | {(x, 0): S if x % 2 == 0 else G for x in range(5)}
         self.assertEqual(self.a.advise(grid, [G]).step, 2)
@@ -91,19 +107,21 @@ class AdvisorTest(unittest.TestCase):
     def test_random_games_only_legal_moves(self):
         """200 случайных ходов: ходы легальны, карты не повторяются, приманка не касается змеи."""
         rnd = random.Random(7)
+        shapes = [P, "path:UL+LR", "path:UR+LL", "path:UL+UR", "path:LR+LL", "path:UL+UR+LL"]
         kinds = [k for k in R.NAMES if k not in (P, R.EMPTY, R.UNKNOWN, R.ARCHITECT, R.SACRIFICE)]
         for game in range(4):
             grid = {L.ENTRY: P} | (ROAD | ARCH if game % 2 else {(3, 2): R.ARCHITECT})
             for _ in range(50):
-                adv = self.a.advise(grid, [P if rnd.random() < .5 else rnd.choice(kinds) for _ in range(6)])
+                adv = self.a.advise(grid, [rnd.choice(shapes if rnd.random() < .5 else kinds)
+                                             for _ in range(6)])
                 self.assertEqual(sorted([m.card for m in adv.moves] + [m.card for m in adv.skipped]), list(range(6)))
                 for m in adv.moves:
                     self.assertTrue(R.can_place(grid, m.cell, m.kind), m)
                     if m.fodder:
                         for n in R.neighbours(m.cell):
                             if n in self.a.outer or (n in L.SNAKE_ROAD and n != L.ENTRY):
-                                self.assertFalse(R.connects(m.kind, grid.get(n, R.EMPTY)), m)
-                    grid[m.cell] = m.kind
+                                self.assertFalse(R.connects(R.base(m.kind), grid.get(n, R.EMPTY)), m)
+                    grid[m.cell] = R.base(m.kind)
                 for c in rnd.sample(sorted(set(grid) - {L.ENTRY, *ARCH}), k=min(5, len(grid) - 2)):
                     grid.pop(c)
                     if rnd.random() < .3:

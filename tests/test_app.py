@@ -70,21 +70,28 @@ class AppTest(unittest.TestCase):
                 # закрыли экран храма — подсказки исчезли
                 FakeGrabber.frame = np.zeros((1080, 1920, 3), np.uint8)
                 self.assertTrue(self.wait(lambda: ctl.window.scene is None), "подсказка не исчезла")
-                # запасной режим: снимок только после подтверждения, что окно спрятано
+                # запасной режим: подсказки попадают в снимок, поэтому читать можно только спрятанное окно
                 ctl.worker.blink = True
-                veiled = []
                 real = FakeGrabber.grab
 
                 def grab(me, rect):
-                    veiled.append(ctl.window.veiled)
-                    return real(me, rect)
+                    img = real(me, rect)
+                    if ctl.window.scene and not ctl.window.veiled:
+                        img = img.copy()
+                        img[:, :420] = 90  # «подсказки» закрыли карты
+                    return img
 
                 with mock.patch.object(FakeGrabber, "grab", grab):
                     FakeGrabber.frame = S.full_screen(grid, [R.GOLEM, R.PATH, R.SMITHY])
-                    self.assertTrue(self.wait(lambda: ctl.window.scene))
-                    veiled.clear()
-                    self.assertTrue(self.wait(lambda: len(veiled) >= 2))
-                    self.assertEqual(set(veiled), {True})
+                    self.assertTrue(self.wait(lambda: ctl.window.scene and len(ctl.window.scene.advice.moves) == 3))
+                    self.assertFalse(self.wait(lambda: len(ctl.window.scene.advice.moves) != 3, 3), "подсказка скачет")
+                    FakeGrabber.frame = S.full_screen(grid | {(1, 0): R.GOLEM}, [R.PATH, R.SMITHY])
+                    self.assertTrue(self.wait(lambda: ctl.window.scene.advice.progress[0] == 1))
+                    self.assertEqual(len(ctl.window.scene.advice.moves), 2)
+                # отдельное окно показывает ту же сцену
+                ctl.show_mirror(True)
+                self.assertTrue(self.wait(lambda: ctl.mirror.scene is not None), "отдельное окно пустое")
+                self.assertGreater(ctl.mirror.grab().toImage().pixelColor(700, 200).value(), 0)
             finally:
                 ctl.stop()
             self.assertTrue(ctl.worker.isFinished())

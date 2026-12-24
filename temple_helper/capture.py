@@ -20,6 +20,13 @@ if WINDOWS:
     _u32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
     _u32.IsIconic.argtypes = [wintypes.HWND]
     _u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_int, wintypes.UINT]
+    _u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _u32.GetForegroundWindow.restype = wintypes.HWND
+    _u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _u32.IsWindowVisible.argtypes = [wintypes.HWND]
     _u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     _u32.GetAsyncKeyState.restype = ctypes.c_short
 
@@ -49,12 +56,39 @@ def hide_from_capture(hwnd: int, on: bool = True) -> bool:
     return bool(_u32.SetWindowDisplayAffinity(hwnd, 0x11 if on else 0))
 
 
+def keep_on_top(hwnd: int):
+    """Поднимает окно над всеми, не забирая фокус у игры."""
+    if WINDOWS:
+        _u32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0200)
+
+
+def describe(hwnd: int) -> str:
+    """Строка для журнала: что Windows думает о нашем окне и об окне игры."""
+    if not WINDOWS:
+        return "не Windows"
+
+    def info(h):
+        r = wintypes.RECT()
+        _u32.GetWindowRect(h, ctypes.byref(r))
+        return (f"rect=({r.left},{r.top},{r.right},{r.bottom}) ex=0x{_u32.GetWindowLongW(h, -20) & 0xFFFFFFFF:08x} "
+                f"visible={bool(_u32.IsWindowVisible(h))}")
+    game = _u32.FindWindowW(None, WINDOW_TITLE)
+    title = ctypes.create_unicode_buffer(200)
+    _u32.GetWindowTextW(_u32.GetForegroundWindow(), title, 200)
+    v = sys.getwindowsversion()
+    return (f"Windows {v.major}.{v.minor}.{v.build}; оверлей: {info(hwnd)}; "
+            f"игра: {info(game) if game else 'окно не найдено'}; сверху: {title.value!r}")
+
+
 def key_down(vk: int) -> bool:
     return WINDOWS and bool(_u32.GetAsyncKeyState(vk) & 0x8000)
 
 
-def _no_captureblt():
-    """Флаг CAPTUREBLT заставляет курсор мерцать при каждом снимке и добавляет в кадр прозрачные окна."""
+def _captureblt(on: bool):
+    """Флаг CAPTUREBLT добавляет в снимок прозрачные окна, но от него мерцает курсор.
+
+    Обычно он выключен; включаем на один снимок, чтобы проверить, виден ли оверлей на экране.
+    """
     import importlib
     for name in ("mss.windows.gdi", "mss.windows"):  # mss 10.2+ и более ранние
         try:
@@ -62,7 +96,7 @@ def _no_captureblt():
         except ImportError:
             continue
         if hasattr(module, "CAPTUREBLT"):
-            module.CAPTUREBLT = 0
+            module.CAPTUREBLT = 0x40000000 if on else 0
 
 
 class Grabber:
@@ -70,7 +104,7 @@ class Grabber:
 
     def __init__(self):
         if WINDOWS:
-            _no_captureblt()
+            _captureblt(False)
         self.sct = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
     def rect(self):
@@ -79,6 +113,16 @@ class Grabber:
             return r
         m = self.sct.monitors[1] if len(self.sct.monitors) > 1 else self.sct.monitors[0]
         return m["left"], m["top"], m["width"], m["height"]
+
+    def grab_layered(self, rect) -> np.ndarray:
+        """Снимок вместе с прозрачными окнами — то, что видит человек."""
+        if not WINDOWS:
+            return self.grab(rect)
+        _captureblt(True)
+        try:
+            return self.grab(rect)
+        finally:
+            _captureblt(False)
 
     def grab(self, rect) -> np.ndarray:
         left, top, w, h = rect

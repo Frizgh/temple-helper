@@ -91,18 +91,21 @@ class Advisor:
             linked = R.reachable(grid, L.ENTRY)
             for i, kind in left:
                 for prio, cell, why, fodder in self._options(grid, kind, step):
-                    if not any(n in linked and R.connects(kind, grid[n]) for n in R.neighbours(cell)):
+                    if not any(n in linked and R.connects(R.base(kind), grid[n]) and R.faces(kind, cell, n)
+                               for n in R.neighbours(cell)):
                         continue  # опора оторвана от входа: сначала чиним дорогу
-                    key = (prio, i)
+                    # перекрёсток встанет куда угодно, поэтому сначала тратим дороги с меньшим числом выходов
+                    key = (prio, len(R.exits(kind)) if R.base(kind) == R.PATH else 0, i)
                     if best is None or key < best[0]:
                         best = (key, Move(i, kind, cell, why, fodder))
             if best is None:
                 break
             move = best[1]
             adv.moves.append(move)
-            grid[move.cell] = move.kind
+            grid[move.cell] = R.base(move.kind)
             left = [(i, k) for i, k in left if i != move.card]
-        adv.skipped += [Move(i, k, None, "некуда поставить без вреда змее") for i, k in left]
+        adv.skipped += [Move(i, k, None, "нет места под такую форму дороги" if R.base(k) == R.PATH
+                             else "некуда поставить без вреда змее") for i, k in left]
         adv.skipped.sort(key=lambda m: m.card)
 
         self._diagnose(adv, dict(cells) | {L.ENTRY: R.PATH}, cards)
@@ -113,14 +116,15 @@ class Advisor:
 
     def _options(self, grid, kind, step):
         """Варианты (приоритет, клетка, пояснение, приманка?) для одной карты; меньше — важнее."""
+        road = R.base(kind) == R.PATH
         if step == 1:
-            if kind == R.PATH:
-                c = self._next_road(grid, L.LURE_ROAD)
+            if road:
+                c = self._next_road(grid, L.LURE_ROAD, kind)
                 if c:
                     yield (1, 0), c, "дорога под архитектора" if c in L.LURE_ROAD else "обход занятой клетки", False
         else:
-            if kind == R.PATH:
-                c = self._next_road(grid, self._needed_road(grid))
+            if road:
+                c = self._next_road(grid, self._needed_road(grid), kind)
                 if c:
                     yield (1, 0), c, "дорога к змее" if c in self.road_pos else "обход занятой клетки", False
             else:
@@ -230,19 +234,22 @@ class Advisor:
                     todo.append(n)
         return seen
 
-    def _next_road(self, grid, wanted):
-        """Клетка, куда положить следующую дорогу, с обходом занятых."""
-        net = self._network(grid)
+    def _next_road(self, grid, wanted, kind):
+        """Клетка, куда положить эту дорогу, чтобы приблизиться к плану; занятые клетки обходим."""
+        net, first = self._network(grid), True
         for goal in wanted:
             if goal in net or grid.get(goal, R.EMPTY) not in (R.EMPTY, R.PATH):
                 continue  # уже есть или занята комнатой — идём к следующей
-            step = self._route(grid, net, goal)
-            if step:
+            step, cost = self._route(grid, net, goal, kind)
+            # Обход оправдан только ради ближайшей недостающей клетки и только если иначе не пройти.
+            # К дальним клеткам напрямик не срезаем: дорога должна идти по плану.
+            if step and (step in wanted if not first else cost <= self._route(grid, net, goal, R.PATH)[1]):
                 return step
+            first = first and not self._route(grid, net, goal, R.PATH)[0]
         return None
 
-    def _route(self, grid, net, goal):
-        """Дешёвый путь от сети дорог к goal; возвращает его первую пустую клетку."""
+    def _route(self, grid, net, goal, kind):
+        """Дешёвый путь от сети дорог к goal: первая пустая клетка (под форму kind) и цена."""
         heap = [(0, c, None) for c in sorted(net)]
         done = set()
         while heap:
@@ -251,27 +258,30 @@ class Advisor:
                 continue
             done.add(c)
             if c == goal:
-                return first
+                return first, cost
             for n in R.neighbours(c):
                 k = grid.get(n, R.EMPTY)
                 if n in done or k not in (R.EMPTY, R.PATH) or n == L.ARCHITECT_SPOT:
                     continue
                 if k == R.EMPTY and n in AROUND_ARCHITECT:
                     continue  # рядом с архитектором должно быть пусто
+                if k == R.EMPTY and first is None and not R.faces(kind, n, c):
+                    continue  # первая дорога обязана смотреть выходом назад, на уже стоящую
                 # обход лучше вести понизу у входа: эти клетки змее понадобятся последними
                 price = (0 if k == R.PATH else 1 if n in self.road_pos else 2 if n[1] == 8
                          else 6 if n[0] == 8 or n[1] == 0 else 5)
                 heapq.heappush(heap, (cost + price, n, first or (n if k == R.EMPTY else None)))
-        return None
+        return None, 0
 
     # ---------- приманка ----------
     def _fodder(self, grid, kind):
         """Слева от входа, не соединяясь со змеёй и её дорогой."""
+        shape, kind = kind, R.base(kind)
         best = None
         # Пока змея далека от внутренней части, та тоже годится под временную приманку.
         spare = L.FODDER_SPARE if self._front(grid) < len(self.outer) // 2 else []
         for i, c in enumerate(L.FODDER_ZONE + spare):
-            if not R.can_place(grid, c, kind):
+            if not R.can_place(grid, c, shape):
                 continue
             links, bad = 0, int(c in self.inner_set)
             for n in R.neighbours(c):

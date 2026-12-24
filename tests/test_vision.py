@@ -38,6 +38,16 @@ class RealScreens(unittest.TestCase):
         self.assertIsNotNone(b)
         self.assertEqual(self.v.read(S.GUIDE, b).cells, GUIDE_CELLS)
 
+    def test_user_screen_with_path_corners(self):
+        """Живой экран: дороги-углы, архитектор не на месте, линия питания поверх дороги."""
+        img = cv2.imread(str(S.DATA / "user_2.png"))
+        b = self.v.locate(img)
+        r = self.v.read(img, b)
+        self.assertEqual(r.cells, {
+            **{c: P for c in [(3, 4), (4, 4), (4, 5), (4, 6), (4, 7), (4, 8)]}, (3, 8): R.SURGEON, (5, 7): R.GENERATOR,
+            (4, 1): R.LEGION, (4, 2): R.SPYMASTER, (4, 3): R.LEGION, (5, 4): R.ALCHEMY, (7, 1): R.ARCHITECT})
+        self.assertEqual([c.kind for c in r.cards], [R.VAULT, R.ALCHEMY, "path:UL+LL", "path:UL+UR", R.VAULT, P])
+
     def test_no_board_no_detection(self):
         noise = np.random.default_rng(1).integers(0, 255, (720, 1280, 3), dtype=np.uint8)
         for img in (S.USER[:, :900], noise, np.zeros((720, 1280, 3), np.uint8)):

@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QWidget
 from . import layout as L
 from . import rooms as R
 from .advisor import Advice
-from .vision import RATIO, Board, Card
+from .vision import Board, Card
 
 # Цвет пары «карта — клетка» по порядку установки. Красный занят под «не ставить».
 COLORS = ["#3DFF6E", "#35D6FF", "#FFE14D", "#FF6BF2", "#FF9A3D", "#A89BFF", "#FFFFFF", "#7DFFD9"]
@@ -99,7 +99,7 @@ def paint(p: QPainter, s: Scene, panel: bool = True):
         _outline(p, b.diamond(m.cell, .88), col, line, 70)
         x, y = b.center(m.cell)
         _badge(p, x, y - u * .20, u * .23, str(n + 1), col)
-        _label(p, x, y + u * .27, R.NAMES[m.kind][0], col, u * .19)
+        _label(p, x, y + u * .27, R.NAMES[R.base(m.kind)][0], col, u * .19)
         if m.card < len(s.cards):
             c = s.cards[m.card]
             w, h = u * 1.12, u * .98
@@ -138,9 +138,9 @@ def _panel(p, s: Scene):
     if adv.step > 1:
         rows.append((f"Край змеи: {adv.progress[0]} из {adv.progress[1]}", QColor("#D8D8D8"), px, False))
     for n, m in enumerate(adv.moves):
-        rows.append((f"{n + 1}. {R.NAMES[m.kind][1]}: {m.why}", color(n), px, True))
+        rows.append((f"{n + 1}. {R.NAMES[R.base(m.kind)][1]}: {m.why}", color(n), px, True))
     for m in adv.skipped:
-        rows.append((f"✕ {R.NAMES[m.kind][1]}: {m.why}", QColor(RED), px, False))
+        rows.append((f"✕ {R.NAMES[R.base(m.kind)][1]}: {m.why}", QColor(RED), px, False))
     rows += [(t, QColor(GOLD), px * .95, False) for t in adv.notes]
 
     pad, width = px * .7, u * 5.6
@@ -165,6 +165,42 @@ def _panel(p, s: Scene):
         p.drawText(box, flags, text)
 
 
+PROBE = (40, 40, 32, 32)  # проверочный квадрат внутри окна игры
+
+
+class Mirror(QWidget):
+    """Обычное окно с той же картинкой: запасной вариант, если оверлей поверх игры не виден."""
+
+    def __init__(self):
+        super().__init__(None, Qt.Window)
+        self.setWindowTitle("Храм: подсказки")
+        self.resize(1000, 560)
+        self.image, self.scene = None, None
+
+    def set_picture(self, image, scene):
+        self.image, self.scene = image, scene
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#101010"))
+        if not self.scene or self.image is None:
+            p.setPen(QColor("#D8D8D8"))
+            p.setFont(_font(18))
+            p.drawText(self.rect(), Qt.AlignCenter, "Открой экран храма в игре")
+        else:
+            b = self.scene.board
+            left = min([c.x for c in self.scene.cards] or [b.ox - 7 * b.u]) - 1.6 * b.u
+            top, right, bottom = b.oy - 9.5 * b.u, b.ox + 12.8 * b.u, b.oy + 5 * b.u
+            k = min(self.width() / (right - left), self.height() / (bottom - top))
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.scale(k, k)
+            p.translate(-left, -top)
+            p.drawImage(0, 0, self.image)
+            paint(p, self.scene)
+        p.end()
+
+
 class Overlay(QWidget):
     """Прозрачное окно поверх игры: клики проходят насквозь, фокус не забирает."""
 
@@ -186,7 +222,7 @@ class Overlay(QWidget):
     def paintEvent(self, _):
         p = QPainter(self)
         if self.probe:
-            p.fillRect(0, 0, 24, 24, QColor(255, 0, 255))
+            p.fillRect(*PROBE, QColor(255, 0, 255))
         elif self.enabled and self.scene and not self.veiled:
             paint(p, self.scene)
         p.end()

@@ -52,6 +52,30 @@ NAMES = {
     UNKNOWN: ("?", "не распознано"), EMPTY: ("", ""),
 }
 
+# Стороны клетки на экране: вверх-влево, вверх-вправо, вниз-вправо, вниз-влево.
+SIDES = {"UL": (-1, 0), "UR": (0, -1), "LR": (1, 0), "LL": (0, 1)}
+
+
+def path_kind(exits) -> str:
+    """Карта дороги с выходами. Перекрёсток на все четыре стороны — просто PATH."""
+    exits = [s for s in SIDES if s in set(exits)]
+    return PATH if len(exits) == 4 else PATH + ":" + "+".join(exits)
+
+
+def base(kind: str) -> str:
+    """Тип без формы: на поле любая дорога — PATH."""
+    return kind.split(":", 1)[0]
+
+
+def exits(kind: str) -> tuple:
+    return tuple(kind.split(":", 1)[1].split("+")) if ":" in kind else tuple(SIDES)
+
+
+def faces(kind: str, cell, other) -> bool:
+    """Смотрит ли карта в клетке cell выходом на клетку other (у комнат выходов нет — всегда да)."""
+    return base(kind) != PATH or (other[0] - cell[0], other[1] - cell[1]) in {SIDES[s] for s in exits(kind)}
+
+
 GARRISONS = frozenset({GARRISON, TRANSCENDENT, LEGION})
 
 _LINKS = {
@@ -112,16 +136,23 @@ def reachable(grid: Grid, start, without=None) -> set:
 
 
 def can_place(grid: Grid, cell, room: str) -> bool:
-    """Разрешит ли игра поставить карту в клетку."""
+    """Разрешит ли игра поставить карту в клетку.
+
+    Новая дорога обязана смотреть выходом на соседнюю дорогу (встречный выход не нужен).
+    Комнату можно приставить к дороге с любой стороны.
+    """
+    shape, room = room, base(room)
     if not (0 <= cell[0] < SIZE and 0 <= cell[1] < SIZE) or grid.get(cell, EMPTY) != EMPTY:
         return False
     if room in (REWARD, UNKNOWN, ARCHITECT, EMPTY, SACRIFICE):
         return False
     near = [(n, grid.get(n, EMPTY)) for n in neighbours(cell)]
+    if room == PATH:
+        return any(k == PATH and faces(shape, cell, n) for n, k in near)
     kinds = {k for _, k in near}
     if PATH in kinds:
         return not (room == ALTAR and ALTAR in grid.values())
-    if room in (PATH, GENERATOR, VAULT):
+    if room in (GENERATOR, VAULT):
         return False
     if room == ALTAR and ALTAR in grid.values():
         return False

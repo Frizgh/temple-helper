@@ -247,17 +247,17 @@ class Vision:
 
     def _classify_card(self, patch):
         kind, score = self._icon(patch)
-        q = _ncc(patch, self.path_card)
-        p = float(q.max()) if q is not None else -1.0
-        if p >= PATH_MIN and p > score:
-            return R.PATH, p
         if score >= ICON_MIN:
-            return kind, score
+            q = _ncc(patch, self.path_card)
+            return (R.PATH, float(q.max())) if q is not None and q.max() > max(score, PATH_MIN) else (kind, score)
+        exits = path_exits(patch)
+        if exits:
+            return R.path_kind(exits), 1.0
         px = patch.astype(np.float32)
         red = float(((px[..., 2] > 90) & (px[..., 2] > 3 * px[..., 0] + 10)).mean())
         if red > RED_MIN:   # ярко-красный рисунок — «Sacrifice Room»
             return R.SACRIFICE, red
-        return R.UNKNOWN, max(score, p)
+        return R.UNKNOWN, score
 
     # ---------- всё вместе ----------
     def read(self, img, board: Board, column: float | None = None) -> Reading:
@@ -277,6 +277,9 @@ def _subpixel(line, i):
 # Пол комнат и дорог коричневый, пустая клетка — почти чёрная с сизой сеткой.
 FLOOR_MIN = 9.0
 BLOB_MIN = 26.0
+CARD_FLOOR = 4.0
+CARD_FLAT = 9.0
+ARMS = {"UL": (-18, -15), "UR": (18, -15), "LR": (18, 15), "LL": (-18, 15)}  # рукава дороги на карте при шаге 60
 EMPTY_BLOB = 14.0
 _yy, _xx = np.mgrid[-36:37, -36:37].astype(np.float32)
 _FLOOR = ((abs(_xx) / 60 + abs(_yy) / 51.4 > .40) & (abs(_xx) / 60 + abs(_yy) / 51.4 < .55)).astype(np.uint8)
@@ -288,6 +291,20 @@ def floor_score(patch) -> float:
         patch = cv2.resize(patch, _FLOOR.shape[::-1])
     px = patch[_FLOOR > 0].astype(np.float32)
     return float(np.median(px[:, 2] - px[:, 0]))
+
+
+def path_exits(patch) -> list[str]:
+    """Куда открыта дорога на карте. Пусто — это не дорога."""
+    cy, cx = patch.shape[0] // 2, patch.shape[1] // 2
+
+    def brown(x, y, r=3):
+        px = patch[cy + y - r:cy + y + r + 1, cx + x - r:cx + x + r + 1].astype(np.float32)
+        return float(np.median(px[..., 2] - px[..., 0]))
+
+    core = cv2.cvtColor(patch[cy - 6:cy + 7, cx - 6:cx + 7], cv2.COLOR_BGR2GRAY)
+    if brown(0, 0, 6) < CARD_FLOOR or core.std() > CARD_FLAT:
+        return []  # в середине дороги ровный пол, у комнаты там иконка
+    return [side for side, (dx, dy) in ARMS.items() if brown(dx, dy) >= CARD_FLOOR]
 
 
 def blob_score(patch) -> float:

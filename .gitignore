@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 config.json
+log.txt
 screenshots/
 result.png
 dist/
