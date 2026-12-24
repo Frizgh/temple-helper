@@ -24,6 +24,7 @@ from PySide6.QtGui import QImage, QPainter  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from . import __version__, capture, layout  # noqa: E402
+from . import rooms as R  # noqa: E402
 from .advisor import Advisor  # noqa: E402
 from .overlay import PROBE, Mirror, Overlay, Scene, paint  # noqa: E402
 from .tracker import Tracker  # noqa: E402
@@ -33,7 +34,7 @@ cv2.setNumThreads(1)
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config.json"
-VK_SHIFT, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10 = 0x10, 0x75, 0x76, 0x77, 0x78, 0x79
+VK_SHIFT, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10 = 0x10, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79
 
 
 def load_config() -> dict:
@@ -114,7 +115,8 @@ class Pipeline:
         if advice:
             # координаты карт берём свежие, пока на экране та же рука, что и в совете
             cards = tuple(r.cards) if keys == self.tracker.cards or not self.scene else self.scene.cards
-            scene = Scene(self.board, cards, advice)
+            roads = frozenset(c for c, k in self.tracker.cells.items() if k == R.PATH)
+            scene = Scene(self.board, cards, advice, roads, self.advisor.plan)
             if scene != self.scene:
                 self.scene = scene
         return self.scene
@@ -442,6 +444,12 @@ class Controller(QObject):
         return fresh
 
     def poll_keys(self):
+        if self.pressed(VK_F5):
+            on = not self.window.full_plan
+            self.window.full_plan = self.mirror.full_plan = on
+            self.window.update()
+            self.mirror.update()
+            print("Показываю готовый храм (F5 — вернуть подсказки)" if on else "Показываю подсказки этого шага")
         if self.pressed(VK_F6):
             self.show_mirror(not self.mirror.isVisible())
         if self.pressed(VK_F7):
@@ -469,7 +477,7 @@ def run_overlay() -> int:
     app.setQuitOnLastWindowClosed(False)
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     print(f"Подсказчик по храму Ваал {__version__}")
-    print("F6 — подсказки отдельным окном, F7 — сохранить снимок, F8 — скрыть/показать, "
+    print("F5 — показать готовый храм, F6 — подсказки отдельным окном, F7 — сохранить снимок, F8 — скрыть/показать, "
           "F9 — найти поле заново, Shift+F10 — выход")
     for s in app.screens():
         g = s.geometry()
@@ -484,7 +492,6 @@ def annotate(src: str, dst: str) -> int:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtGui import QGuiApplication
 
-    from . import rooms as R
     _app = QGuiApplication.instance() or QGuiApplication([])  # нужен для шрифтов
     img = cv2.imdecode(np.fromfile(src, np.uint8), cv2.IMREAD_COLOR)
     if img is None:

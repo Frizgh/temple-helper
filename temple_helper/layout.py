@@ -20,12 +20,10 @@ SNAKE_ROAD = ([(4, 8), (4, 7), (5, 7), (6, 7), (7, 7)] + [(7, y) for y in range(
               + [(x, 1) for x in range(6, 0, -1)])
 # Шаг 1: та же дорога плюс два отростка, которые заставляют архитектора встать в (5, 3).
 LURE_ROAD = SNAKE_ROAD + [(3, 2), (3, 3), (3, 4), (1, 2), (1, 3), (1, 4)]
-# Дороги-приманки слева от входа (фиолетовые на картинке шага 3).
+# Дороги-приманки слева от входа (фиолетовые на картинке шага 3). Дальше этого угла лишнее не кладём:
+# в середине поля оно мешает и архитектору, и будущей змее.
 BAIT_ROAD = [(3, 8), (2, 8), (2, 7), (1, 7)]
 FODDER_ZONE = [(x, y) for y in (8, 7, 6) for x in (3, 2, 1, 0)] + [(1, 5), (0, 5)]
-# Запас: внутренние клетки подальше от дороги и архитектора, пока змея до них не дошла.
-FODDER_SPARE = [(x, y) for y in (5, 4) for x in (3, 2, 1, 0) if (x, y) not in ((1, 5), (0, 5), (3, 4), (1, 4))]
-
 _ORDER = [R.EMPTY, R.PATH, R.GARRISON, R.TRANSCENDENT, R.LEGION, R.COMMANDER, R.ARMOURY, R.SMITHY,
           R.GENERATOR, R.SPYMASTER, R.SYNTHFLESH, R.SURGEON, R.GOLEM, R.ALCHEMY, R.THAUMATURGE,
           R.CORRUPTION, R.ALTAR, R.REWARD, R.VAULT, R.ARCHITECT, R.SACRIFICE]

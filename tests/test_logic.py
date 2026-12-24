@@ -33,6 +33,17 @@ class AdvisorTest(unittest.TestCase):
         self.assertEqual(adv.step, 1)
         self.assertEqual([m.cell for m in adv.moves], [(4, 7), (5, 7), (6, 7)])
 
+    def test_route_preview_leads_through_whole_lure_road(self):
+        """Доска пользователя: Generator на дороге, архитектор стоит прямо на маршруте."""
+        grid = {c: P for c in [(3, 4), (4, 4), (4, 5), (4, 6), (4, 7), (4, 8)]} | {
+            (3, 8): R.SURGEON, (2, 4): R.ALCHEMY, (4, 2): R.SPYMASTER, (4, 3): R.LEGION, (5, 7): R.GENERATOR,
+            (7, 1): R.ARCHITECT}
+        adv = self.a.advise(grid, [P, R.VAULT, R.ARMOURY, G, S, R.VAULT])
+        self.assertEqual(adv.route[:4], [(5, 8), (6, 8), (6, 7), (7, 7)])
+        self.assertEqual(adv.moves[0].cell, adv.route[0])
+        self.assertTrue({c for c in L.LURE_ROAD if c not in grid} <= set(adv.route))
+        self.assertTrue(all(m.cell[0] <= 3 and m.cell[1] >= 5 for m in adv.moves[1:]))
+
     def test_step1_goes_around_blocked_cell(self):
         grid = {L.ENTRY: P, (4, 7): P, (5, 7): P, (6, 7): R.GARRISON}
         adv = self.a.advise(grid, [P, P, P, P])
@@ -118,8 +129,10 @@ class AdvisorTest(unittest.TestCase):
                 for m in adv.moves:
                     self.assertTrue(R.can_place(grid, m.cell, m.kind), m)
                     if m.fodder:
+                        self.assertLessEqual(m.cell[0], 3, "лишнее — только слева от входа")
+                        self.assertGreaterEqual(m.cell[1], 5)
                         for n in R.neighbours(m.cell):
-                            if n in self.a.outer or (n in L.SNAKE_ROAD and n != L.ENTRY):
+                            if n in self.a.outer or (n in L.SNAKE_ROAD and n not in self.a.gate):
                                 self.assertFalse(R.connects(R.base(m.kind), grid.get(n, R.EMPTY)), m)
                     grid[m.cell] = R.base(m.kind)
                 for c in rnd.sample(sorted(set(grid) - {L.ENTRY, *ARCH}), k=min(5, len(grid) - 2)):
@@ -151,7 +164,7 @@ class MedalTest(unittest.TestCase):
         self.assertEqual((adv.moves[0].cell, adv.moves[0].medal), ((2, 0), False))
 
     def test_only_full_panel_spends_one_useless_medal(self):
-        grid = {L.ENTRY: P, (4, 7): P}
+        grid = self.road
         spent = [m.kind for m in self.a.advise(grid, self.HAND).moves]
         self.assertEqual(len(spent), 1)
         self.assertNotIn(spent[0], (S, G))
@@ -159,7 +172,10 @@ class MedalTest(unittest.TestCase):
 
     def test_spends_what_the_plan_never_needs(self):
         hand = ["m:" + k for k in (R.GENERATOR, S, G, R.GARRISON, R.VAULT, R.ARMOURY)]
-        self.assertEqual([m.kind for m in self.a.advise({L.ENTRY: P, (4, 7): P}, hand).moves], [R.VAULT])
+        self.assertEqual([m.kind for m in self.a.advise(self.road, hand).moves], [R.VAULT])
+
+    def test_first_step_keeps_all_medals(self):
+        self.assertEqual(self.a.advise({L.ENTRY: P, (4, 7): P}, self.HAND).moves, [])
 
     def test_nothing_is_placed_while_temple_runs(self):
         self.assertEqual(self.a.advise(self.road, [P, S] + self.HAND, active=True).moves, [])

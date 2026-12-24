@@ -1,16 +1,16 @@
 """Рисование подсказок. paint() работает и в окне поверх игры, и на картинке (--image)."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from . import layout as L
 from . import rooms as R
 from .advisor import Advice
-from .vision import Board, Card
+from .vision import ASSETS, Board, Card
 
 # Цвет пары «карта — клетка» по порядку установки. Красный занят под «не ставить».
 COLORS = ["#3DFF6E", "#35D6FF", "#FFE14D", "#FF6BF2", "#FF9A3D", "#A89BFF", "#FFFFFF", "#7DFFD9"]
@@ -22,6 +22,8 @@ class Scene:
     board: Board
     cards: tuple[Card, ...]
     advice: Advice
+    roads: frozenset = frozenset()  # где дорога уже лежит
+    plan: dict = field(default_factory=dict, compare=False)  # готовый храм целиком (F5)
 
 
 def color(i: int) -> QColor:
@@ -80,11 +82,12 @@ def _cross(p, x, y, r, col: QColor, width):
         p.drawLine(QPointF(x - r, y + r), QPointF(x + r, y - r))
 
 
-def paint(p: QPainter, s: Scene, panel: bool = True):
+def paint(p: QPainter, s: Scene, full_plan: bool = False):
     p.setRenderHint(QPainter.Antialiasing)
     b, adv, u = s.board, s.advice, s.board.u
     line = max(2.0, u * .055)
 
+    _future(p, s, line, full_plan)
     for c in adv.blocked:
         x, y = b.center(c)
         _cross(p, x, y + u * .02, u * .20, QColor(RED), line)
@@ -113,8 +116,52 @@ def paint(p: QPainter, s: Scene, panel: bool = True):
         if m.card < len(s.cards):
             c = s.cards[m.card]
             _cross(p, c.x, c.y, u * .38, QColor(RED), line * 1.4)
-    if panel:
-        _panel(p, s)
+    _panel(p, s)
+
+
+_icons: dict = {}
+
+
+def _icon(kind) -> QImage:
+    if kind not in _icons:
+        name = next((n for n, k in R.ICONS.items() if k == kind), None)
+        _icons[kind] = QImage(str(ASSETS / f"icons/{name}.png")) if name else QImage()
+    return _icons[kind]
+
+
+def _future(p, s: Scene, line, full_plan):
+    """Бледно: что ещё впереди. Линия — дорога, маленькие иконки — будущие комнаты."""
+    b, adv, u = s.board, s.advice, s.board.u
+    now = {m.cell for m in adv.moves}
+    ghost = s.plan if full_plan else adv.ghost
+    p.save()
+    p.setOpacity(.75 if full_plan else .42)
+    for c, kind in ghost.items():
+        if c in now or kind == R.ARCHITECT:
+            continue
+        x, y = b.center(c)
+        if kind == R.PATH:
+            _outline(p, b.diamond(c, .35), QColor("#C8B070"), line * .6)
+        else:
+            r = u * .27
+            p.drawImage(QRectF(x - r, y - r, 2 * r, 2 * r), _icon(kind))
+    p.restore()
+    if full_plan or not adv.route:
+        return
+    col = QColor(COLORS[0])
+    built = {L.ENTRY}
+    p.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 150), line * .8, Qt.DashLine, Qt.RoundCap))
+    done = set(s.roads) | built
+    for c in adv.route:  # каждый кусок тянется от уже проложенного соседа
+        prev = next((n for n in R.neighbours(c) if n in done), None)
+        if prev:
+            p.drawLine(QPointF(*b.center(prev)), QPointF(*b.center(c)))
+        done.add(c)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(col.red(), col.green(), col.blue(), 170))
+    for c in adv.route:
+        if c not in now:
+            p.drawEllipse(QPointF(*b.center(c)), u * .09, u * .09)
 
 
 def _architect(p, b: Board, adv: Advice, line):
@@ -139,6 +186,8 @@ def _panel(p, s: Scene):
         rows.append(("Архитектор на месте", color(0), px, True))
     elif adv.architect:
         rows.append(("Архитектор не на месте", QColor(RED), px, True))
+    if s.plan and adv.step == 1:
+        rows.append(("Зелёный пунктир — вся дорога. Готовый храм: F5", QColor("#D8D8D8"), px * .95, False))
     if adv.step > 1:
         rows.append((f"Край змеи: {adv.progress[0]} из {adv.progress[1]}", QColor("#D8D8D8"), px, False))
     for n, m in enumerate(adv.moves):
@@ -187,6 +236,7 @@ class Mirror(QWidget):
         self.setWindowTitle("Храм: подсказки")
         self.resize(1000, 560)
         self.image, self.scene = None, None
+        self.full_plan = False
 
     def set_picture(self, image, scene):
         self.image, self.scene = image, scene
@@ -209,7 +259,7 @@ class Mirror(QWidget):
             p.scale(k, k)
             p.translate(-left, -top)
             p.drawImage(0, 0, self.image)
-            paint(p, self.scene)
+            paint(p, self.scene, self.full_plan)
         p.end()
 
 
@@ -224,6 +274,7 @@ class Overlay(QWidget):
         self.scene: Scene | None = None
         self.enabled = True
         self.veiled = False  # на время снимка в запасном режиме не рисуем ничего
+        self.full_plan = False  # F5: показать готовый храм
         self.probe = False  # проверочный квадрат: видит ли захват экрана наше окно
 
     def set_scene(self, scene):
@@ -236,5 +287,5 @@ class Overlay(QWidget):
         if self.probe:
             p.fillRect(*PROBE, QColor(255, 0, 255))
         elif self.enabled and self.scene and not self.veiled:
-            paint(p, self.scene)
+            paint(p, self.scene, self.full_plan)
         p.end()
