@@ -14,7 +14,7 @@ from .vision import ASSETS, Board, Card
 
 # Цвет пары «карта — клетка» по порядку установки. Красный занят под «не ставить».
 COLORS = ["#3DFF6E", "#35D6FF", "#FFE14D", "#FF6BF2", "#FF9A3D", "#A89BFF", "#FFFFFF", "#7DFFD9"]
-RED, GOLD, VIOLET = "#FF4040", "#FFC94D", "#C77DFF"
+RED, GOLD, VIOLET, ROAD = "#FF4040", "#FFC94D", "#C77DFF", "#F2F2F2"
 
 
 @dataclass(frozen=True)
@@ -22,7 +22,7 @@ class Scene:
     board: Board
     cards: tuple[Card, ...]
     advice: Advice
-    roads: frozenset = frozenset()  # где дорога уже лежит
+    cells: dict = field(default_factory=dict)  # что сейчас на поле
     plan: dict = field(default_factory=dict, compare=False)  # готовый храм целиком (F5)
 
 
@@ -87,7 +87,10 @@ def paint(p: QPainter, s: Scene, full_plan: bool = False):
     b, adv, u = s.board, s.advice, s.board.u
     line = max(2.0, u * .055)
 
-    _future(p, s, line, full_plan)
+    if full_plan:
+        _finished(p, s, line)
+        return
+    _future(p, s, line)
     for c in adv.blocked:
         x, y = b.center(c)
         _cross(p, x, y + u * .02, u * .20, QColor(RED), line)
@@ -129,13 +132,42 @@ def _icon(kind) -> QImage:
     return _icons[kind]
 
 
-def _future(p, s: Scene, line, full_plan):
+def _finished(p, s: Scene, line):
+    """F5: только готовый храм и сверка с ним, без подсказок текущего шага."""
+    b, u = s.board, s.board.u
+    good = 0
+    for c, kind in s.plan.items():
+        x, y = b.center(c)
+        have = s.cells.get(c, R.EMPTY)
+        if R.same_card(have, kind):
+            good += 1
+            _outline(p, b.diamond(c, .88), color(0), line * .9, 25)
+            continue
+        if have != R.EMPTY:  # стоит не то: показываем, что должно быть
+            _outline(p, b.diamond(c, .88), QColor(RED), line * .7)
+        p.save()
+        p.setOpacity(.85)
+        r = u * (.27 if have == R.EMPTY else .22)
+        spot = QRectF(x - r, y - r, 2 * r, 2 * r) if have == R.EMPTY else QRectF(x - r, y + u * .12, 2 * r, 2 * r)
+        if kind == R.PATH:
+            _outline(p, b.diamond(c, .35), QColor("#C8B070"), line * .6)
+        else:
+            p.drawImage(spot, _icon(kind))
+        p.restore()
+    _table(p, s, [("Готовый храм", QColor("#FFFFFF"), 1.12, True),
+                  (f"Уже на месте: {good} из {len(s.plan)}", color(0), 1, True),
+                  ("Зелёная рамка — стоит верно. Красная — стоит не то, маленькая иконка внизу показывает, "
+                   "что должно быть", QColor("#D8D8D8"), .95, False),
+                  ("F5 — вернуться к подсказкам", QColor(GOLD), 1, True)])
+
+
+def _future(p, s: Scene, line):
     """Бледно: что ещё впереди. Линия — дорога, маленькие иконки — будущие комнаты."""
     b, adv, u = s.board, s.advice, s.board.u
     now = {m.cell for m in adv.moves}
-    ghost = s.plan if full_plan else adv.ghost
+    ghost = adv.ghost
     p.save()
-    p.setOpacity(.75 if full_plan else .42)
+    p.setOpacity(.42)
     for c, kind in ghost.items():
         if c in now or kind == R.ARCHITECT:
             continue
@@ -146,12 +178,12 @@ def _future(p, s: Scene, line, full_plan):
             r = u * .27
             p.drawImage(QRectF(x - r, y - r, 2 * r, 2 * r), _icon(kind))
     p.restore()
-    if full_plan or not adv.route:
+    if not adv.route:
         return
-    col = QColor(COLORS[0])
+    col = QColor(ROAD)
     built = {L.ENTRY}
     p.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 150), line * .8, Qt.DashLine, Qt.RoundCap))
-    done = set(s.roads) | built
+    done = {c for c, k in s.cells.items() if k == R.PATH} | built
     for c in adv.route:  # каждый кусок тянется от уже проложенного соседа
         prev = next((n for n in R.neighbours(c) if n in done), None)
         if prev:
@@ -179,7 +211,7 @@ def _architect(p, b: Board, adv: Advice, line):
 
 
 def _panel(p, s: Scene):
-    b, adv, u = s.board, s.advice, s.board.u
+    adv, u = s.advice, s.board.u
     px = max(12.0, u * .235)
     rows = [(adv.title, QColor("#FFFFFF"), px * 1.12, True)]
     if adv.architect_ok:
@@ -187,7 +219,8 @@ def _panel(p, s: Scene):
     elif adv.architect:
         rows.append(("Архитектор не на месте", QColor(RED), px, True))
     if s.plan and adv.step == 1:
-        rows.append(("Зелёный пунктир — вся дорога. Готовый храм: F5", QColor("#D8D8D8"), px * .95, False))
+        rows.append(("Белый пунктир — временная дорога, чтобы архитектор встал в жёлтую клетку. В готовом храме "
+                     "её не будет. Готовый храм: F5", QColor("#D8D8D8"), px * .95, False))
     if adv.step > 1:
         rows.append((f"Край змеи: {adv.progress[0]} из {adv.progress[1]}", QColor("#D8D8D8"), px, False))
     for n, m in enumerate(adv.moves):
@@ -202,6 +235,16 @@ def _panel(p, s: Scene):
             rows.append((f"Береги медальоны {saved[0].why}: {keep}", QColor(GOLD), px * .95, False))
     rows += [(t, QColor(GOLD), px * .95, False) for t in adv.notes]
 
+    _draw_table(p, s, rows, px)
+
+
+def _table(p, s: Scene, rows):
+    px = max(12.0, s.board.u * .235)
+    _draw_table(p, s, [(text, col, px * k, bold) for text, col, k, bold in rows], px)
+
+
+def _draw_table(p, s: Scene, rows, px):
+    b, u = s.board, s.board.u
     pad, width = px * .7, u * 5.6
     hand = [c for c in s.cards if not c.medal]
     if hand:

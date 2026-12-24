@@ -64,20 +64,30 @@ class Advisor:
         self.start = [c for c in outer if c in L.SNAKE_ROAD]
         self.inner = [c for c in rooms if self.chain_pos[c] > cut]
         self.inner_set = set(self.inner)
-        self.road_pos = {c: i for i, c in enumerate(L.SNAKE_ROAD)}
-        self.reserved = set(L.LURE_ROAD) | set(self.plan)
+        # Змея от входа вперёд: Generator, Thaumaturge, Alchemy Lab, Armoury, Smithy...
+        self.head = self.start + self.outer[::-1]
+        self._choose_road({})
+
+    def _choose_road(self, grid):
+        """Временная дорога зависит от того, стоит ли уже начало змеи."""
+        self.bypass = any(self._built(grid, c) for c in self.start)
+        self.road = L.BYPASS_ROAD if self.bypass else L.SNAKE_ROAD
+        self.lure = self.road + L.LURE_BRANCHES
+        self.road_pos = {c: i for i, c in enumerate(self.road)}
+        self.reserved = set(self.lure) | set(self.plan)
         # Дорога у входа остаётся навсегда: к ней лишнее приставлять можно, автор гайда так и делает.
-        self.gate = {c for c in order if self.plan[c] == R.PATH}
+        self.gate = {c for c, k in self.plan.items() if k == R.PATH} | ({(4, 6)} if self.bypass else set())
 
     # ---------- общее ----------
     def advise(self, cells: R.Grid, cards: list[str], active: bool = False) -> Advice:
         """cards — что можно поставить; медальоны помечены приставкой "m:". active — храм уже запущен."""
         grid = dict(cells)
         grid.setdefault(L.ENTRY, R.PATH)
+        self._choose_road(grid)
         arch = next((c for c, k in grid.items() if k == R.ARCHITECT), None)
         ok = arch == L.ARCHITECT_SPOT
         built = sum(self._built(grid, c) for c in self.outer)
-        if not ok and built < STARTED:
+        if not ok and self._front(grid) < STARTED:
             step, title = 1, "Шаг 1 из 3: дорога для архитектора"
         elif built < len(self.outer):
             step, title = 2, "Шаг 2 из 3: змея Smithy / Golem Works"
@@ -171,20 +181,27 @@ class Advisor:
     def _built(self, grid, cell) -> bool:
         return R.same_card(grid.get(cell, R.EMPTY), self.plan[cell])
 
+    def _right(self, grid, cell) -> bool:
+        """Комната стоит там же, где в готовом храме."""
+        return cell in self.plan and self._built(grid, cell)
+
     def _options(self, grid, kind, step):
         """Варианты (приоритет, клетка, пояснение, приманка?) для одной карты; меньше — важнее."""
         road = R.base(kind) == R.PATH
         if step == 1:
             if road:
-                c = self._next_road(grid, L.LURE_ROAD, kind)
+                c = self._next_road(grid, self.lure, kind)
                 if c:
-                    yield (1, 0), c, "дорога для архитектора" if c in L.LURE_ROAD else self._around(grid), False
+                    yield (1, 0), c, "дорога для архитектора" if c in self.lure else self._around(grid), False
+            else:
+                yield from self._from_entry(grid, kind)
         else:
             if road:
                 c = self._next_road(grid, self._needed_road(grid), kind)
                 if c:
                     yield (1, 0), c, "дорога к змее" if c in self.road_pos else self._around(grid), False
             else:
+                yield from self._from_entry(grid, kind)
                 yield from self._snake(grid, kind)
         yield from self._fodder(grid, kind)
 
@@ -204,7 +221,19 @@ class Advisor:
         done = [self._built(grid, c) for c in self.outer]
         if all(done):
             return len(done)
-        return next((i for i in range(1, len(done)) if done[i - 1] and not done[i]), 0)
+        front = self._front(grid)  # куски, растущие от входа, сюда не относятся
+        return next((i for i in range(1, front + 1) if done[i - 1] and not done[i]), 0)
+
+    def _from_entry(self, grid, kind):
+        """Продолжить змею от входа, если её начало уже стоит правильно."""
+        if not self.bypass:
+            return
+        run = next((i for i, c in enumerate(self.head) if not self._built(grid, c)), len(self.head))
+        if run < len(self.head):
+            c = self.head[run]
+            if (R.same_card(kind, self.plan[c]) and R.can_place(grid, c, kind)
+                    and self._clean(grid, c, kind, True)):
+                yield (0, 50), c, "змея от входа, на своё место", False
 
     def _snake(self, grid, kind):
         gap, front = self._gap(grid), self._front(grid)
@@ -260,20 +289,20 @@ class Advisor:
         gap = self._gap(grid)
         if gap == len(self.outer):
             # Концовка: держим связь со входом, пока на её место не встали первые комнаты.
-            return [] if any(self._built(grid, c) for c in self.start) else L.SNAKE_ROAD[:4]
+            return [] if self.bypass else self.road[:4]
         if gap == 0:
-            return L.SNAKE_ROAD
+            return self.road
         for c in self.outer[gap - 1:]:
             touch = [self.road_pos[n] for n in R.neighbours(c) if n in self.road_pos]
             if touch:
-                return L.SNAKE_ROAD[:max(touch) + 1]
+                return self.road[:max(touch) + 1]
         return []
 
     def _spare_road(self, grid):
         """Самая дальняя ненужная дорога, после удаления которой ничего не повиснет."""
         need = len(self._needed_road(grid))
         linked = R.reachable(grid, L.ENTRY)
-        for c in reversed(L.SNAKE_ROAD[need:]):
+        for c in reversed(self.road[need:]):
             if grid.get(c) != R.PATH or self.plan.get(c) == R.PATH or c not in linked:
                 continue
             if len(R.reachable(grid, L.ENTRY, without=c)) == len(linked) - 1:
@@ -291,16 +320,15 @@ class Advisor:
                     todo.append(n)
         return seen
 
-    @staticmethod
-    def _around(grid) -> str:
-        block = next((grid[c] for c in L.SNAKE_ROAD if grid.get(c, R.PATH) not in (R.PATH, R.ARCHITECT)), None)
+    def _around(self, grid) -> str:
+        block = next((grid[c] for c in self.road if grid.get(c, R.PATH) not in (R.PATH, R.ARCHITECT)), None)
         return f"дорога в обход {R.NAMES[block][0]}" if block else "дорога в обход"
 
     def _route_ahead(self, grid, step) -> list:
         """Вся оставшаяся дорога шага, как если бы карт-перекрёстков было сколько угодно."""
         grid, out = dict(grid), []
         while len(out) < 40:
-            c = self._next_road(grid, L.LURE_ROAD if step == 1 else self._needed_road(grid), R.PATH)
+            c = self._next_road(grid, self.lure if step == 1 else self._needed_road(grid), R.PATH)
             if c is None:
                 break
             grid[c] = R.PATH
@@ -341,7 +369,7 @@ class Advisor:
                 if k == R.EMPTY and first is None and not R.faces(kind, n, c):
                     continue  # первая дорога обязана смотреть выходом назад, на уже стоящую
                 # обход лучше вести понизу у входа: эти клетки змее понадобятся последними
-                price = (0 if k == R.PATH else 1 if n in self.road_pos else 2 if n[1] == 8
+                price = (0 if k == R.PATH else 1 if n in self.road_pos else 2 if n[1] == 8 and not self.bypass
                          else 6 if n[0] == 8 or n[1] == 0 else 5)
                 heapq.heappush(heap, (cost + price, n, first or (n if k == R.EMPTY else None)))
         return None, 0
@@ -387,17 +415,17 @@ class Advisor:
     # ---------- пояснения ----------
     def _diagnose(self, adv: Advice, grid, cards):
         if adv.step == 1:
-            for c in L.LURE_ROAD:
-                if grid.get(c, R.EMPTY) not in (R.EMPTY, R.PATH, R.ARCHITECT):
+            for c in self.lure:
+                if grid.get(c, R.EMPTY) not in (R.EMPTY, R.PATH, R.ARCHITECT) and not self._right(grid, c):
                     adv.blocked.append(c)
-            adv.blocked += sorted(c for c in AROUND_ARCHITECT if c in grid and grid[c] != R.ARCHITECT)
-            if all(grid.get(c) in (R.PATH, R.ARCHITECT) for c in L.LURE_ROAD):
+            adv.blocked += sorted(c for c in AROUND_ARCHITECT if c in grid and grid[c] != R.ARCHITECT
+                                  and not self._right(grid, c))
+            if all(grid.get(c) in (R.PATH, R.ARCHITECT) for c in self.lure):
                 adv.notes.append("Дорога готова: проходи храм, пока архитектор не встанет в отмеченную клетку")
             if adv.architect is None:
                 adv.notes.append("Архитектора на поле не видно")
             if adv.route:
-                adv.notes.append(f"Осталось дороги: {len(adv.route)}. С ней архитектор скорее всего "
-                                 "появится в жёлтой клетке")
+                adv.notes.append(f"Осталось временной дороги: {len(adv.route)}")
         else:
             gap, front = self._gap(grid), self._front(grid)
             if not adv.architect_ok:

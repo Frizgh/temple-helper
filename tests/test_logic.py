@@ -39,10 +39,25 @@ class AdvisorTest(unittest.TestCase):
             (3, 8): R.SURGEON, (2, 4): R.ALCHEMY, (4, 2): R.SPYMASTER, (4, 3): R.LEGION, (5, 7): R.GENERATOR,
             (7, 1): R.ARCHITECT}
         adv = self.a.advise(grid, [P, R.VAULT, R.ARMOURY, G, S, R.VAULT])
-        self.assertEqual(adv.route[:4], [(5, 8), (6, 8), (6, 7), (7, 7)])
+        # Generator стоит как в готовом храме: его не трогаем, а клетки змеи за ним дорогой не занимаем
+        self.assertNotIn((5, 7), adv.blocked)
+        self.assertEqual(adv.route[:3], [(5, 6), (6, 6), (7, 6)])
+        self.assertFalse(set(adv.route) & {(5, 8), (6, 7), (6, 8), (7, 8), (8, 8)})
         self.assertEqual(adv.moves[0].cell, adv.route[0])
-        self.assertTrue({c for c in L.LURE_ROAD if c not in grid} <= set(adv.route))
+        self.assertTrue({c for c in L.BYPASS_ROAD + L.LURE_BRANCHES if c not in grid} <= set(adv.route))
         self.assertTrue(all(m.cell[0] <= 3 and m.cell[1] >= 5 for m in adv.moves[1:]))
+
+    def test_snake_grows_from_generator_at_entry(self):
+        grid = {L.ENTRY: P, (4, 7): P, (5, 7): R.GENERATOR}
+        for kind, cell in ((R.THAUMATURGE, (6, 7)), (R.ALCHEMY, (6, 8)), (R.ARMOURY, (7, 8)), (S, (8, 8)), (G, (8, 7))):
+            move = self.a.advise(grid, [R.VAULT, kind]).moves[0]
+            self.assertEqual((move.kind, move.cell, move.fodder), (kind, cell, False))
+            grid[cell] = kind
+        self.assertEqual(self.a.advise(grid, [P]).step, 1)  # край у входа не считается собранной змеёй
+
+    def test_fresh_temple_uses_road_from_guide(self):
+        route = self.a.advise({L.ENTRY: P}, [P]).route
+        self.assertEqual([L.ENTRY] + route[:len(L.SNAKE_ROAD) - 1], L.SNAKE_ROAD)
 
     def test_step1_goes_around_blocked_cell(self):
         grid = {L.ENTRY: P, (4, 7): P, (5, 7): P, (6, 7): R.GARRISON}
@@ -122,6 +137,8 @@ class AdvisorTest(unittest.TestCase):
         kinds = [k for k in R.NAMES if k not in (P, R.EMPTY, R.UNKNOWN, R.ARCHITECT, R.SACRIFICE)]
         for game in range(4):
             grid = {L.ENTRY: P} | (ROAD | ARCH if game % 2 else {(3, 2): R.ARCHITECT})
+            if game > 1:
+                grid |= {(4, 7): P, (5, 7): R.GENERATOR}
             for _ in range(50):
                 adv = self.a.advise(grid, [rnd.choice(shapes if rnd.random() < .5 else kinds)
                                              for _ in range(6)])
@@ -132,7 +149,7 @@ class AdvisorTest(unittest.TestCase):
                         self.assertLessEqual(m.cell[0], 3, "лишнее — только слева от входа")
                         self.assertGreaterEqual(m.cell[1], 5)
                         for n in R.neighbours(m.cell):
-                            if n in self.a.outer or (n in L.SNAKE_ROAD and n not in self.a.gate):
+                            if n in self.a.outer or (n in self.a.road and n not in self.a.gate):
                                 self.assertFalse(R.connects(R.base(m.kind), grid.get(n, R.EMPTY)), m)
                     grid[m.cell] = R.base(m.kind)
                 for c in rnd.sample(sorted(set(grid) - {L.ENTRY, *ARCH}), k=min(5, len(grid) - 2)):

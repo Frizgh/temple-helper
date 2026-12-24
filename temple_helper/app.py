@@ -115,8 +115,7 @@ class Pipeline:
         if advice:
             # координаты карт берём свежие, пока на экране та же рука, что и в совете
             cards = tuple(r.cards) if keys == self.tracker.cards or not self.scene else self.scene.cards
-            roads = frozenset(c for c, k in self.tracker.cells.items() if k == R.PATH)
-            scene = Scene(self.board, cards, advice, roads, self.advisor.plan)
+            scene = Scene(self.board, cards, advice, dict(self.tracker.cells), self.advisor.plan)
             if scene != self.scene:
                 self.scene = scene
         return self.scene
