@@ -128,6 +128,43 @@ class AdvisorTest(unittest.TestCase):
                         grid[c] = P
 
 
+class MedalTest(unittest.TestCase):
+    HAND = ["m:" + k for k in (R.GENERATOR, R.UNKNOWN, R.UNKNOWN, R.GARRISON, S, G)]
+
+    def setUp(self):
+        self.a = Advisor()
+        self.road = ROAD | ARCH
+
+    def test_smithy_and_golem_are_saved_for_corner(self):
+        adv = self.a.advise(self.road, self.HAND)
+        self.assertEqual({m.kind for m in adv.kept if m.why == "для угла"}, {S, G})
+        self.assertFalse([m for m in adv.moves if m.kind in (S, G)])
+
+    def test_saved_pair_is_spent_at_corner(self):
+        grid = self.road | {c: self.a.plan[c] for c in self.a.outer[:7]}
+        adv = self.a.advise(grid, self.HAND)
+        self.assertEqual([(m.kind, m.cell, m.medal) for m in adv.moves[:2]], [(G, (7, 0), True), (S, (8, 0), True)])
+
+    def test_spare_smithy_extends_snake_but_card_goes_first(self):
+        grid = self.road | {(0, 0): S, (1, 0): G}
+        adv = self.a.advise(grid, [S, "m:" + S, "m:" + S])
+        self.assertEqual((adv.moves[0].cell, adv.moves[0].medal), ((2, 0), False))
+
+    def test_only_full_panel_spends_one_useless_medal(self):
+        grid = {L.ENTRY: P, (4, 7): P}
+        spent = [m.kind for m in self.a.advise(grid, self.HAND).moves]
+        self.assertEqual(len(spent), 1)
+        self.assertNotIn(spent[0], (S, G))
+        self.assertEqual(self.a.advise(grid, self.HAND[:5]).moves, [])
+
+    def test_spends_what_the_plan_never_needs(self):
+        hand = ["m:" + k for k in (R.GENERATOR, S, G, R.GARRISON, R.VAULT, R.ARMOURY)]
+        self.assertEqual([m.kind for m in self.a.advise({L.ENTRY: P, (4, 7): P}, hand).moves], [R.VAULT])
+
+    def test_nothing_is_placed_while_temple_runs(self):
+        self.assertEqual(self.a.advise(self.road, [P, S] + self.HAND, active=True).moves, [])
+
+
 class TrackerTest(unittest.TestCase):
     def setUp(self):
         self.t = Tracker()

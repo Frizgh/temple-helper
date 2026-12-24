@@ -22,19 +22,20 @@ class FakeGrabber:
         return 0, 0, w, h
 
     def grab(self, rect):
-        return self.frame
+        x, y, w, h = rect
+        return self.frame[y:y + h, x:x + w]
 
 
 class PipelineTest(unittest.TestCase):
     def test_change_in_far_corner_is_noticed(self):
         """Клетка (8, 0) — самая правая: раньше она выпадала из области слежения."""
         grid = {c: R.PATH for c in L.SNAKE_ROAD} | {L.ARCHITECT_SPOT: R.ARCHITECT, (7, 0): R.GOLEM}
-        pipe, now = A.Pipeline(), 0.0
+        pipe, size = A.Pipeline(), (1920, 1080)
         for cells, hand in ((grid, [R.SMITHY, R.PATH]), (grid | {(8, 0): R.SMITHY}, [R.SMITHY, R.PATH])):
             frame = S.full_screen(cells, hand)
-            for _ in range(2):
-                now += .01
-                pipe.step(frame, now)
+            for _ in range(5):
+                rects = pipe.plan(size)
+                pipe.feed(A.cut(frame, rects), rects, size)
         self.assertEqual(pipe.tracker.cells.get((8, 0)), R.SMITHY)
 
 
@@ -76,7 +77,7 @@ class AppTest(unittest.TestCase):
 
                 def grab(me, rect):
                     img = real(me, rect)
-                    if ctl.window.scene and not ctl.window.veiled:
+                    if ctl.window.isVisible() and not ctl.window.veiled and rect[0] < 420:
                         img = img.copy()
                         img[:, :420] = 90  # «подсказки» закрыли карты
                     return img

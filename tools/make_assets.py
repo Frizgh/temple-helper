@@ -30,17 +30,14 @@ cv2.imwrite(str(out / "walls_mask.png"), mask.astype(np.uint8) * 255)
 
 # Рамка карты: медиана по шести картам, середина вырезана маской.
 k = V.CELL_U / board.u
-hw, hh = V.CARD_HALF
-frames, inner = [], []
+hw, hh = 43, 31
+frames = []
 for i in range(6):
     cx, cy = 375.5, 193 + 137.1 * i
     m = np.float32([[k, 0, hw - cx * k], [0, k, hh - cy * k]])
-    frames.append(cv2.warpAffine(img, m, (2 * hw + 1, 2 * hh + 1), flags=cv2.INTER_AREA))
+    frames.append(cv2.warpAffine(cv2.GaussianBlur(img, (0, 0), .45 / k), m, (2 * hw + 1, 2 * hh + 1)))
 med = np.median(np.stack(frames), 0).astype(np.uint8)
 yy, xx = np.mgrid[-hh:hh + 1, -hw:hw + 1]
 d = abs(xx) / (1.10 * V.CELL_U) + abs(yy) / (.955 * V.CELL_U)
 cv2.imwrite(str(out / "card_frame.png"), med)
 cv2.imwrite(str(out / "card_mask.png"), ((d > .93) & (d < 1.22)).astype(np.uint8) * 255)
-r = V.PATH_HALF
-path = np.median(np.stack([frames[i] for i in (0, 3, 5)]), 0).astype(np.uint8)
-cv2.imwrite(str(out / "card_path.png"), path[hh - r:hh + r + 1, hw - r:hw + r + 1])

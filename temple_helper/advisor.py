@@ -14,6 +14,7 @@ from . import rooms as R
 
 LOOKAHEAD = 3   # на сколько клеток можно забежать вперёд, если нужной по порядку карты нет
 AHEAD = True    # лишние Smithy/Golem ставить заготовкой дальше по краю, а не в приманку
+CORNER = 7      # с этой комнаты края начинается угол (8, 0): здесь тратим сбережённые медальоны
 STARTED = 4     # столько комнат змеи — уже не возвращаемся к шагу 1, даже если архитектор ушёл
 AROUND_ARCHITECT = frozenset(R.neighbours(L.ARCHITECT_SPOT))
 
@@ -25,6 +26,7 @@ class Move:
     cell: tuple | None   # None — не ставить
     why: str
     fodder: bool = False
+    medal: bool = False  # это медальон справа, а не карта
 
 
 @dataclass
@@ -35,6 +37,7 @@ class Advice:
     architect_ok: bool
     moves: list[Move] = field(default_factory=list)   # в порядке установки
     skipped: list[Move] = field(default_factory=list)
+    kept: list[Move] = field(default_factory=list)    # медальоны, которые лучше придержать
     blocked: list[tuple] = field(default_factory=list)      # на пути плана стоит не то
     sacrifice: tuple | None = None                          # какую дорогу снести следующей
     notes: list[str] = field(default_factory=list)
@@ -63,7 +66,8 @@ class Advisor:
         self.reserved = set(L.LURE_ROAD) | set(self.plan)
 
     # ---------- общее ----------
-    def advise(self, cells: R.Grid, cards: list[str]) -> Advice:
+    def advise(self, cells: R.Grid, cards: list[str], active: bool = False) -> Advice:
+        """cards — что можно поставить; медальоны помечены приставкой "m:". active — храм уже запущен."""
         grid = dict(cells)
         grid.setdefault(L.ENTRY, R.PATH)
         arch = next((c for c, k in grid.items() if k == R.ARCHITECT), None)
@@ -77,39 +81,84 @@ class Advisor:
             step, title = 3, "Шаг 3: достраиваем до архитектора"
         adv = Advice(step, title, arch, ok, progress=(built, len(self.outer)))
 
-        left = []
+        left, medals = [], []
         for i, kind in enumerate(cards):
-            if kind in (R.UNKNOWN, R.REWARD):
+            if kind.startswith("m:"):
+                medals.append((i, kind[2:]))
+            elif kind in (R.UNKNOWN, R.REWARD):
                 adv.skipped.append(Move(i, kind, None, "не ставить: награда архитектора или не распознано"))
             elif kind == R.SACRIFICE:
                 pass  # это не комната, а жертва: клетку покажет adv.sacrifice
             else:
                 left.append((i, kind))
+        if active:
+            adv.notes.append("Храм запущен. Карты и медальоны ставятся перед следующим запуском")
+            return adv
+        spend = self._usable_medals(grid, step, medals, adv)
+        worth = {i: n for n, (i, _) in enumerate(spend)}  # чем меньше, тем не жальче
+        left += spend
+        is_medal = {i for i, _ in medals}
         # Жадно: каждый раз лучший ход из оставшихся, дальше считаем его уже сделанным.
         while left:
             best = None
             linked = R.reachable(grid, L.ENTRY)
             for i, kind in left:
                 for prio, cell, why, fodder in self._options(grid, kind, step):
+                    if i in is_medal and not self._worth_medal(kind, prio, fodder, len(medals)):
+                        continue
                     if not any(n in linked and R.connects(R.base(kind), grid[n]) and R.faces(kind, cell, n)
                                for n in R.neighbours(cell)):
                         continue  # опора оторвана от входа: сначала чиним дорогу
                     # перекрёсток встанет куда угодно, поэтому сначала тратим дороги с меньшим числом выходов
-                    key = (prio, len(R.exits(kind)) if R.base(kind) == R.PATH else 0, i)
+                    key = (prio[0], i in is_medal, worth.get(i, 0), prio, len(R.exits(kind)) if R.base(kind) == R.PATH else 0, i)
                     if best is None or key < best[0]:
-                        best = (key, Move(i, kind, cell, why, fodder))
+                        best = (key, Move(i, kind, cell, why, fodder, i in is_medal))
             if best is None:
                 break
             move = best[1]
             adv.moves.append(move)
             grid[move.cell] = R.base(move.kind)
             left = [(i, k) for i, k in left if i != move.card]
+            if move.medal and move.fodder:  # ради свободного места хватит одного
+                adv.kept += [Move(i, k, None, "пригодится", medal=True) for i, k in left if i in is_medal]
+                left = [(i, k) for i, k in left if i not in is_medal]
+        adv.kept += [Move(i, k, None, "пригодится", medal=True) for i, k in left if i in is_medal]
+        adv.kept.sort(key=lambda m: m.card)
+        left = [(i, k) for i, k in left if i not in is_medal]
         adv.skipped += [Move(i, k, None, "нет места под такую форму дороги" if R.base(k) == R.PATH
                              else "некуда поставить без вреда змее") for i, k in left]
         adv.skipped.sort(key=lambda m: m.card)
 
         self._diagnose(adv, dict(cells) | {L.ENTRY: R.PATH}, cards)
         return adv
+
+    # ---------- медальоны ----------
+    def _usable_medals(self, grid, step, medals, adv):
+        """Какие медальоны можно тратить сейчас. По одному Smithy и Golem Works гайд велит беречь для угла."""
+        near_corner = self._front(grid) >= CORNER
+        out, saved = [], set()
+        for i, kind in medals:
+            if kind not in R.NAMES or kind in (R.UNKNOWN, R.REWARD, R.ARCHITECT):
+                continue  # усиление, замок и прочее советчик не трогает
+            if kind in (R.SMITHY, R.GOLEM):
+                if step == 1:
+                    adv.kept.append(Move(i, kind, None, "для змеи", medal=True))
+                    continue
+                if not near_corner and kind not in saved:
+                    saved.add(kind)
+                    adv.kept.append(Move(i, kind, None, "для угла", medal=True))
+                    continue
+            out.append((i, kind))
+        # когда придётся чем-то жертвовать, первым идёт то, что реже нужно в готовом храме
+        need = list(self.plan.values())
+        return sorted(out, key=lambda m: sum(R.same_card(m[1], k) for k in need))
+
+    @staticmethod
+    def _worth_medal(kind, prio, fodder, count) -> bool:
+        """Медальон ценнее карты: тратим на змею, а в приманку — только если все шесть мест заняты."""
+        if fodder:
+            return count >= 6 and kind not in (R.SMITHY, R.GOLEM)
+        return prio[0] != 4  # заготовки впереди медальонов не стоят
 
     def _built(self, grid, cell) -> bool:
         return R.same_card(grid.get(cell, R.EMPTY), self.plan[cell])
@@ -342,7 +391,7 @@ class Advisor:
                 nxt = self.outer[next((i for i in missing if i >= min(gap, front)), missing[0])]
                 adv.notes.append(f"Дальше по порядку нужна {R.NAMES[self.plan[nxt]][1]}")
                 if nxt in ((7, 0), (8, 0), (8, 1)):
-                    adv.notes.append("Угол — самое трудное место: ставь Smithy и Golem Works вместе, прибереги медальон")
+                    adv.notes.append("Угол — самое трудное место: ставь Smithy и Golem Works вместе, для этого и берегли медальоны")
             else:
                 adv.notes.append("Край готов. Концовку сверяй с видео из гайда, чтобы не сломать храм")
         if R.SACRIFICE in cards or R.ALTAR in grid.values():

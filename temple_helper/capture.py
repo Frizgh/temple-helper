@@ -56,6 +56,27 @@ def hide_from_capture(hwnd: int, on: bool = True) -> bool:
     return bool(_u32.SetWindowDisplayAffinity(hwnd, 0x11 if on else 0))
 
 
+def be_gentle():
+    """Понижает приоритет всей программы: игра важнее."""
+    if WINDOWS:
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.SetPriorityClass(k32.GetCurrentProcess(), 0x4000)
+
+
+def exclusive_fullscreen() -> bool:
+    """Игра в настоящем Fullscreen: поверх неё ничего показать нельзя."""
+    if not WINDOWS:
+        return False
+    state = ctypes.c_int(0)
+    try:
+        ctypes.WinDLL("shell32").SHQueryUserNotificationState(ctypes.byref(state))
+    except (OSError, AttributeError):
+        return False
+    return state.value == 3
+
+
 def keep_on_top(hwnd: int):
     """Поднимает окно над всеми, не забирая фокус у игры."""
     if WINDOWS:

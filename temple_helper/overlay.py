@@ -102,9 +102,13 @@ def paint(p: QPainter, s: Scene, panel: bool = True):
         _label(p, x, y + u * .27, R.NAMES[R.base(m.kind)][0], col, u * .19)
         if m.card < len(s.cards):
             c = s.cards[m.card]
-            w, h = u * 1.12, u * .98
+            w, h = (u * .84, u * .72) if c.medal else (u * 1.12, u * .98)
             _outline(p, [(c.x, c.y - h), (c.x + w, c.y), (c.x, c.y + h), (c.x - w, c.y)], col, line * 1.4)
-            _badge(p, c.x + w * .80, c.y - h * .55, u * .30, str(n + 1), col)
+            _badge(p, c.x + w * .80, c.y - h * .55, u * (.24 if c.medal else .30), str(n + 1), col)
+    for m in adv.kept:
+        if m.card < len(s.cards):
+            c = s.cards[m.card]
+            _label(p, c.x, c.y + u * .52, "оставь", QColor(GOLD), u * .21)
     for m in adv.skipped:
         if m.card < len(s.cards):
             c = s.cards[m.card]
@@ -138,14 +142,21 @@ def _panel(p, s: Scene):
     if adv.step > 1:
         rows.append((f"Край змеи: {adv.progress[0]} из {adv.progress[1]}", QColor("#D8D8D8"), px, False))
     for n, m in enumerate(adv.moves):
-        rows.append((f"{n + 1}. {R.NAMES[R.base(m.kind)][1]}: {m.why}", color(n), px, True))
+        name = "Медальон " + R.NAMES[m.kind][0] if m.medal else R.NAMES[R.base(m.kind)][1]
+        rows.append((f"{n + 1}. {name}: {m.why}", color(n), px, True))
     for m in adv.skipped:
         rows.append((f"✕ {R.NAMES[R.base(m.kind)][1]}: {m.why}", QColor(RED), px, False))
+    if adv.kept:
+        saved = [m for m in adv.kept if m.why != "пригодится"]
+        if saved:
+            keep = ", ".join(R.NAMES[m.kind][0] for m in saved)
+            rows.append((f"Береги медальоны {saved[0].why}: {keep}", QColor(GOLD), px * .95, False))
     rows += [(t, QColor(GOLD), px * .95, False) for t in adv.notes]
 
     pad, width = px * .7, u * 5.6
-    if s.cards:
-        x0, y0 = s.cards[0].x + u * 1.65, s.cards[0].y - u * 1.7
+    hand = [c for c in s.cards if not c.medal]
+    if hand:
+        x0, y0 = hand[0].x + u * 1.65, hand[0].y - u * 1.7
     else:
         x0, y0 = max(b.ox - u * 11, 8), b.oy - u * 10.2
     y0 = max(y0, 8)
@@ -190,8 +201,9 @@ class Mirror(QWidget):
             p.drawText(self.rect(), Qt.AlignCenter, "Открой экран храма в игре")
         else:
             b = self.scene.board
-            left = min([c.x for c in self.scene.cards] or [b.ox - 7 * b.u]) - 1.6 * b.u
-            top, right, bottom = b.oy - 9.5 * b.u, b.ox + 12.8 * b.u, b.oy + 5 * b.u
+            xs = [c.x for c in self.scene.cards]
+            left, right = min(xs + [b.ox - 5.4 * b.u]) - 1.6 * b.u, max(xs + [b.ox + 11.8 * b.u]) + 1.2 * b.u
+            top, bottom = b.oy - 11.5 * b.u, b.oy + 5 * b.u
             k = min(self.width() / (right - left), self.height() / (bottom - top))
             p.setRenderHint(QPainter.SmoothPixmapTransform)
             p.scale(k, k)

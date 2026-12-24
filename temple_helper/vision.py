@@ -4,7 +4,6 @@
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,19 +15,25 @@ from . import rooms as R
 ASSETS = Path(__file__).with_name("assets")
 RATIO = 0.857          # вертикальный шаг / горизонтальный
 ICON_SCALE = 0.01305   # масштаб иконки 60 px на единицу шага u
-CELL_U = 60            # шаг, к которому приводим картинку для распознавания
+CELL_U = 30            # шаг, к которому приводим картинку для распознавания
 WALL_U = 32            # шаг шаблона стен
-WALL_BOX = (-6.9, 3.6, -5.2, 5.2)  # границы шаблона стен в долях u от клетки входа
-CARD_HALF = (86, 62)
-PATH_HALF = 34
+WALL_BOX = (-6.9, 3.6, -5.2, 5.2)   # границы шаблона стен в долях u от клетки входа
+PROBE_BOX = (-3.2, 1.6, -1.8, 2.8)  # кусочек стен у входа: по нему дёшево видно, открыт ли храм
 U_RANGE = (28.0, 130.0)
 
+# Интерфейс игры привязан к высоте окна: по ней сразу известно, где поле.
+U_PER_H, CENTER_Y = 0.04798, 0.4820
+# Карты: столбец от левого края, медальоны: два столбца от правого. Всё в долях u.
+CARD_X, CARD_Y, SLOT = 5.35, -8.60, 2.087
+MEDAL_X, MEDAL_Y = (3.22, 1.144), 0.534 - 4 * RATIO
+
 LOCATE_MIN = 0.50      # порог «поле найдено»
-TRACK_MIN = 0.45
+PROBE_MIN = 0.55
 ICON_MIN = 0.60        # ниже — «не распознано»
+MEDAL_MIN = 0.72       # у медальонов строже: стрелки усиления отдалённо похожи на броню
 FRAME_MIN = 0.62
-PATH_MIN = 0.70
-RED_MIN = 0.015         # у карты Sacrifice Room ярко-красного ~3 %, у прочих до 0,1 %
+RED_MIN = 0.015        # у карты Sacrifice Room ярко-красного ~3 %, у прочих до 0,1 %
+CHANGED = 14           # насколько должна измениться картинка клетки, чтобы читать её заново
 
 
 @dataclass(frozen=True)
@@ -49,12 +54,24 @@ class Board:
         return [(x, y - h), (x + w, y), (x, y + h), (x - w, y)]
 
 
+def expected(w: int, h: int) -> Board:
+    """Где поле должно быть в окне такого размера."""
+    u = U_PER_H * h
+    return Board(w / 2 - 4 * u, CENTER_Y * h + 4 * u * RATIO, u)
+
+
 @dataclass(frozen=True)
 class Card:
+    """Карта слева или медальон справа."""
     kind: str
     x: float
     y: float
     score: float
+    medal: bool = False
+
+    @property
+    def key(self) -> str:
+        return ("m:" if self.medal else "") + self.kind
 
 
 @dataclass
@@ -62,7 +79,7 @@ class Reading:
     board: Board
     cells: R.Grid = field(default_factory=dict)
     cards: list[Card] = field(default_factory=list)
-    scores: dict = field(default_factory=dict)
+    active: bool = False  # храм уже запущен: ставить ничего нельзя
 
 
 def _load(name, flag=cv2.IMREAD_COLOR):
@@ -87,45 +104,92 @@ def _resize(img, k):
     return cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_LINEAR)
 
 
+class Icons:
+    """Сверяет клетку сразу со всеми иконками: нормированная корреляция с маской в три умножения матриц."""
+
+    def __init__(self):
+        n = round(60 * ICON_SCALE * CELL_U)
+        self.n, self.kinds, tpl, masks = n, [], [], []
+        for name, kind in R.ICONS.items():
+            rgba = cv2.resize(_load(f"icons/{name}.png", cv2.IMREAD_UNCHANGED), (n, n), interpolation=cv2.INTER_AREA)
+            m = (rgba[..., 3] > 128).astype(np.float32)
+            c = rgba[..., :3].astype(np.float32)
+            c = (c - (c * m[..., None]).sum((0, 1)) / m.sum()) * m[..., None]
+            self.kinds.append(kind)
+            tpl.append(c.ravel() / np.sqrt((c ** 2).sum()))
+            masks.append(m.ravel())
+        self.tpl, self.masks = np.stack(tpl).T, np.stack(masks).T
+        self.area = self.masks.sum(0)
+
+    def match(self, patch, reach=3):
+        """Лучшая иконка возле центра квадрата: (тип, отклик)."""
+        n, c = self.n, patch.shape[0] // 2
+        a = max(c - n // 2 - reach, 0)
+        img = patch[a:a + n + 2 * reach, a:a + n + 2 * reach].astype(np.float32)
+        if img.shape[0] < n or img.shape[1] < n:
+            return R.UNKNOWN, -1.0
+        win = np.lib.stride_tricks.sliding_window_view(img, (n, n), (0, 1)).reshape(-1, 3, n * n)
+        top = win.transpose(0, 2, 1).reshape(len(win), -1) @ self.tpl
+        sums = win @ self.masks                              # окно × канал × иконка
+        energy = (win ** 2).sum(1) @ self.masks - (sums ** 2).sum(1) / self.area
+        q = top / np.sqrt(np.maximum(energy, 1e-3))
+        k = int(q.max(0).argmax())
+        return self.kinds[k], float(q[:, k].max())
+
+
 class Vision:
-    def __init__(self, threads: int = 4):
-        self.pool = ThreadPoolExecutor(threads)
-        self.walls = _load("walls.png", cv2.IMREAD_GRAYSCALE)
-        self.walls_mask = _load("walls_mask.png", cv2.IMREAD_GRAYSCALE)
-        self.coarse = (_resize(self.walls, .5), (_resize(self.walls_mask, .5) > 127).astype(np.uint8))
-        self.walls_mask = (self.walls_mask > 127).astype(np.uint8)
+    def __init__(self):
+        walls = _load("walls.png", cv2.IMREAD_GRAYSCALE)
+        mask = _load("walls_mask.png", cv2.IMREAD_GRAYSCALE)
+        x0, _, y0, _ = WALL_BOX
+        a, b, c, d = (round((v - o) * WALL_U) for v, o in zip(PROBE_BOX, (x0, x0, y0, y0)))
+        self.walls, self.walls_mask = walls, (mask > 127).astype(np.uint8)
+        self.coarse = _resize(walls, .5), (_resize(mask, .5) > 127).astype(np.uint8)
+        self.nook = _resize(walls[c:d, a:b], .5), (_resize(mask[c:d, a:b], .5) > 127).astype(np.uint8)
         self.frame = _load("card_frame.png")
         self.frame_mask = (_load("card_mask.png", cv2.IMREAD_GRAYSCALE) > 127).astype(np.uint8)
-        self.path_card = _load("card_path.png")
-        self.icons = {}
-        for name, kind in R.ICONS.items():
-            rgba = _load(f"icons/{name}.png", cv2.IMREAD_UNCHANGED)
-            t = _resize(rgba, ICON_SCALE * CELL_U)
-            self.icons[kind] = (t[..., :3].copy(), (t[..., 3] > 128).astype(np.uint8))
+        self.icons = Icons()
+        self.column = CARD_X  # столбец карт в долях u; уточняется, если карт на обычном месте нет
+        self.forget()
+
+    def forget(self):
+        """Забыть прочитанное (храм закрыли)."""
+        self._cache: dict = {}
 
     # ---------- поле ----------
-    def locate(self, img, hint: float | None = None) -> Board | None:
-        """Ищет поле на кадре при любом масштабе. hint — шаг u с прошлого раза."""
+    def probe(self, img, board: Board, origin) -> float:
+        """Насколько кусочек экрана (с углом origin) похож на стены у входа."""
+        k = WALL_U / 2 / board.u
+        small = _resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), k)
+        x = round((board.ox + PROBE_BOX[0] * board.u - origin[0]) * k)
+        y = round((board.oy + PROBE_BOX[2] * board.u - origin[1]) * k)
+        h, w = self.nook[0].shape
+        q = _ncc(small[max(y - 3, 0):y + h + 3, max(x - 3, 0):x + w + 3], *self.nook)
+        return -1.0 if q is None else float(q.max())
+
+    def settle(self, img, board: Board, origin=(0, 0)) -> Board | None:
+        """Уточняет место поля по всем стенам вокруг ожидаемого положения."""
+        b = Board(board.ox - origin[0], board.oy - origin[1], board.u)
+        b = self._refine(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), b, .012, 5, .25)
+        if not b or b.score < LOCATE_MIN:
+            return None
+        return Board(b.ox + origin[0], b.oy + origin[1], b.u, b.score)
+
+    def locate(self, img) -> Board | None:
+        """Ищет поле на кадре при любом масштабе. Долго: только по F9 и для готовых картинок."""
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        scales = np.geomspace(*U_RANGE, 52)
-        if hint:
-            scales = hint * np.array([.98, 1, 1.02])
         tpl, mask = self.coarse
         cu = WALL_U / 2
-
         pad = round(cu * 1.5)  # поле может быть чуть обрезано краем кадра
-
-        def probe(u):
+        found = []
+        for u in np.geomspace(*U_RANGE, 52):
             small = cv2.copyMakeBorder(_resize(gray, cu / u), pad, pad, pad, pad, cv2.BORDER_CONSTANT)
             q = _ncc(small, tpl, mask)
-            if q is None:
-                return -1, u, 0, 0
-            _, v, _, p = cv2.minMaxLoc(q)
-            return v, u, (p[0] - pad) * u / cu, (p[1] - pad) * u / cu
-
-        top = sorted(self.pool.map(probe, scales), reverse=True)[:3]
+            if q is not None:
+                _, v, _, p = cv2.minMaxLoc(q)
+                found.append((v, u, (p[0] - pad) * u / cu, (p[1] - pad) * u / cu))
         best = None
-        for v, u, x, y in top:
+        for v, u, x, y in sorted(found, reverse=True)[:3]:
             if v < LOCATE_MIN * .7:
                 continue
             b = self._refine(gray, Board(x - WALL_BOX[0] * u, y - WALL_BOX[2] * u, u), .035, 9, .35)
@@ -134,11 +198,6 @@ class Vision:
         if best:
             best = self._refine(gray, best, .006, 7, .12) or best
         return best if best and best.score >= LOCATE_MIN else None
-
-    def track(self, img, board: Board) -> Board | None:
-        """Быстрая проверка, что поле на прежнем месте (или чуть сдвинулось)."""
-        b = self._refine(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), board, 0, 1, .25)
-        return b if b and b.score >= TRACK_MIN else None
 
     def _refine(self, gray, b: Board, spread, steps, pad):
         x0, x1, y0, y1 = WALL_BOX
@@ -150,106 +209,131 @@ class Vision:
             return None
         crop = cv2.copyMakeBorder(crop, max(-ay, 0), max(by - h, 0), max(-ax, 0), max(bx - w, 0),
                                   cv2.BORDER_CONSTANT)
-
-        def probe(u):
+        best = None
+        for u in b.u * np.linspace(1 - spread, 1 + spread, steps):
             k = WALL_U / u
             q = _ncc(_resize(crop, k), self.walls, self.walls_mask)
             if q is None:
-                return None
+                continue
             _, v, _, (px, py) = cv2.minMaxLoc(q)
-            dx = _subpixel(q[py], px)
-            dy = _subpixel(q[:, px], py)
-            return Board(float(ax + (px + dx) / k - x0 * u), float(ay + (py + dy) / k - y0 * u), float(u), float(v))
+            if best is None or v > best.score:
+                dx, dy = _subpixel(q[py], px), _subpixel(q[:, px], py)
+                best = Board(float(ax + (px + dx) / k - x0 * u), float(ay + (py + dy) / k - y0 * u), float(u), float(v))
+        return best
 
-        us = b.u * np.linspace(1 - spread, 1 + spread, steps) if steps > 1 else [b.u]
-        found = [r for r in self.pool.map(probe, us) if r]
-        return max(found, key=lambda r: r.score) if found else None
+    # ---------- чтение ----------
+    @staticmethod
+    def regions(b: Board, w: int, h: int) -> dict:
+        """Какие прямоугольники экрана нужны, чтобы прочитать храм."""
+        def box(x0, y0, x1, y1):
+            x0, y0, x1, y1 = max(int(x0), 0), max(int(y0), 0), min(int(x1), w), min(int(y1), h)
+            return (x0, y0, x1, y1) if x1 - x0 > b.u and y1 - y0 > b.u / 3 else None
 
-    # ---------- клетки ----------
-    def read_cells(self, img, board: Board):
+        u, cy = b.u, b.oy - 4 * b.u * RATIO
+        out = {
+            "board": box(b.ox - 5.2 * u, b.oy - 11.4 * u, b.ox + 13.2 * u, b.oy + 4.6 * u),
+            "cards": box(0, b.oy + (CARD_Y - 1.2) * u, (CARD_X + 3.4) * u,
+                         b.oy + (CARD_Y + 7 * SLOT + 1.2) * u),
+            "medals": box(w - 4.3 * u, b.oy + (MEDAL_Y - 1) * u, w, b.oy + (MEDAL_Y + 2 * SLOT + 1) * u),
+            "button": box(b.ox + 1.7 * u, cy + 8.8 * u, b.ox + 6.3 * u, cy + 9.3 * u),
+        }
+        return {k: v for k, v in out.items() if v}
+
+    def read(self, images: dict, rects: dict, board: Board, w: int) -> Reading:
+        """images — снимки прямоугольников rects. Клетки без изменений берутся из памяти."""
         k = CELL_U / board.u
-        jobs = []
+        small = {n: (_resize(img, k), rects[n][0], rects[n][1]) for n, img in images.items()}
+
+        def patch(name, x, y, half):
+            if name not in small:
+                return None
+            img, ox, oy = small[name]
+            px, py = round((x - ox) * k), round((y - oy) * k)
+            if not (0 <= px < img.shape[1] and 0 <= py < img.shape[0]):
+                return None
+            part = img[max(py - half, 0):py + half + 1, max(px - half, 0):px + half + 1]
+            if part.shape[:2] != (2 * half + 1, 2 * half + 1):  # у края кадра
+                part = cv2.copyMakeBorder(part, max(half - py, 0), max(py + half + 1 - img.shape[0], 0),
+                                          max(half - px, 0), max(px + half + 1 - img.shape[1], 0),
+                                          cv2.BORDER_REPLICATE)
+            return part
+
+        cells = {}
         for y in range(9):
             for x in range(9):
-                patch = self._patch(img, board.center((x, y)), k, 36)
-                if patch is not None:
-                    jobs.append(((x, y), patch))
-        cells, scores = {}, {}
-        for cell, kind, score in self.pool.map(lambda j: (j[0], *self._classify_cell(j[1])), jobs):
-            scores[cell] = score
-            if kind != R.EMPTY:
-                cells[cell] = kind
-        return cells, scores
+                p = patch("board", *board.center((x, y)), 18)
+                if p is not None:
+                    kind = self._cached((x, y), p, self._classify_cell)[0]
+                    if kind != R.EMPTY:
+                        cells[(x, y)] = kind
+        def hand():
+            for i in range(8):
+                x, y = self.column * board.u, board.oy + (CARD_Y + i * SLOT) * board.u
+                p = patch("cards", x, y, 56)
+                got = self._cached(("card", i), p, self._classify_slot) if p is not None else None
+                if got:
+                    yield Card(got[0], x + got[2] / k, y + got[3] / k, got[1])
 
-    @staticmethod
-    def _patch(img, center, k, half):
-        """Квадрат вокруг точки, приведённый к шагу CELL_U; None, если клетка за краем кадра."""
-        cx, cy = center
-        if not (0 <= cx < img.shape[1] and 0 <= cy < img.shape[0]):
-            return None
-        r = half / k + 2
-        x0, y0 = int(np.floor(cx - r)), int(np.floor(cy - r))
-        x1, y1 = int(np.ceil(cx + r)), int(np.ceil(cy + r))
-        h, w = img.shape[:2]
-        crop = img[max(y0, 0):min(y1, h), max(x0, 0):min(x1, w)]
-        crop = cv2.copyMakeBorder(crop, max(-y0, 0), max(y1 - h, 0), max(-x0, 0), max(x1 - w, 0),
-                                  cv2.BORDER_REPLICATE)
-        small = _resize(crop, k)
-        mx, my = round((cx - x0) * k), round((cy - y0) * k)
-        return small[max(my - half, 0):my + half + 1, max(mx - half, 0):mx + half + 1]
+        cards = list(hand())
+        if not cards and "cards" in small:
+            strip, ox, _ = small["cards"]
+            x = self._cached("column", strip, self._find_column)
+            if x is not None and abs((ox + x / k) / board.u - self.column) > .1:
+                self.column = (ox + x / k) / board.u
+                cards = list(hand())
+        for i in range(6):
+            x, y = w - MEDAL_X[i % 2] * board.u, board.oy + (MEDAL_Y + i // 2 * SLOT) * board.u
+            p = patch("medals", x, y, 20)
+            got = self._cached(("medal", i), p, self._classify_medal) if p is not None else None
+            if got:
+                cards.append(Card(got[0], x, y, got[1], medal=True))
+        b, _, r = np.median(images["button"].reshape(-1, 3), 0) if "button" in images else (1, 1, 1)
+        return Reading(board, cells, cards, bool(r > 1.8 * b and r > 40))
+
+    def _cached(self, key, patch, classify):
+        old = self._cache.get(key)
+        now = patch.astype(np.int16)
+        if old is not None and old[0].shape == now.shape and np.abs(now - old[0]).max() <= CHANGED:
+            return old[1]
+        got = classify(patch)
+        self._cache[key] = (now, got)
+        return got
 
     def _classify_cell(self, patch):
-        floor = floor_score(patch)
-        if floor < FLOOR_MIN and blob_score(patch) < EMPTY_BLOB:
+        floor, blob = floor_score(patch), blob_score(patch)
+        if floor < FLOOR_MIN and blob < EMPTY_BLOB:
             return R.EMPTY, floor  # пустых клеток большинство, иконки на них не примеряем
-        kind, score = self._icon(patch)
+        kind, score = self.icons.match(patch)
         if score >= ICON_MIN:
             return kind, score
         if floor < FLOOR_MIN:
             return R.EMPTY, floor
-        return (R.UNKNOWN, score) if blob_score(patch) > BLOB_MIN else (R.PATH, floor)
+        return (R.UNKNOWN, score) if blob > BLOB_MIN else (R.PATH, floor)
 
-    def _icon(self, patch):
-        best = (R.UNKNOWN, -1.0)
-        for kind, (tpl, mask) in self.icons.items():
-            q = _ncc(patch, tpl, mask)
-            if q is not None:
-                v = float(q.max())
-                if v > best[1]:
-                    best = (kind, v)
-        return best
-
-    # ---------- карты ----------
-    def read_cards(self, img, board: Board, column: float | None = None) -> list[Card]:
-        k = CELL_U / board.u
-        x0, x1 = 0, max(int(board.ox - 6.6 * board.u), 0)
-        if column is not None:
-            x0, x1 = max(int(column - 1.6 * board.u), 0), int(column + 1.6 * board.u)
-        strip = _resize(img[:, x0:x1], k) if x1 > x0 else None
-        q = _ncc(strip, self.frame, self.frame_mask) if strip is not None and strip.size else None
+    def _find_column(self, strip):
+        """Где в полосе слева стоят карты: x самой похожей рамки или None."""
+        q = _ncc(strip, self.frame, self.frame_mask)
         if q is None:
-            return []
-        hw, hh = CARD_HALF
-        cards, q = [], q.copy()
-        while len(cards) < 12:
-            _, v, _, (px, py) = cv2.minMaxLoc(q)
-            if v < FRAME_MIN:
-                break
-            if not cards or abs(px - cards[0][0]) <= 5:  # карты всегда в одном столбце
-                cards.append((px, py, v))
-            q[max(py - 95, 0):py + 96, max(px - 90, 0):px + 91] = -1
-        out = []
-        for px, py, v in sorted(cards, key=lambda c: c[1]):
-            cx, cy = px + hw, py + hh
-            kind, score = self._classify_card(strip[max(cy - 40, 0):cy + 41, max(cx - 40, 0):cx + 41])
-            out.append(Card(kind, x0 + cx / k, cy / k, score))
-        return out
+            return None
+        _, v, _, (px, _) = cv2.minMaxLoc(q)
+        return px + self.frame.shape[1] // 2 if v >= FRAME_MIN else None
+
+    def _classify_slot(self, patch):
+        """Место под карту: (тип, отклик, сдвиг x, сдвиг y) или None, если карты нет."""
+        q = _ncc(patch, self.frame, self.frame_mask)
+        if q is None:
+            return None
+        _, v, _, (px, py) = cv2.minMaxLoc(q)
+        if v < FRAME_MIN:
+            return None
+        cx, cy, half = px + self.frame.shape[1] // 2, py + self.frame.shape[0] // 2, 20
+        kind, score = self._classify_card(patch[max(cy - half, 0):cy + half + 1, max(cx - half, 0):cx + half + 1])
+        return kind, score, cx - patch.shape[1] // 2, cy - patch.shape[0] // 2
 
     def _classify_card(self, patch):
-        kind, score = self._icon(patch)
+        kind, score = self.icons.match(patch)
         if score >= ICON_MIN:
-            q = _ncc(patch, self.path_card)
-            return (R.PATH, float(q.max())) if q is not None and q.max() > max(score, PATH_MIN) else (kind, score)
+            return kind, score
         exits = path_exits(patch)
         if exits:
             return R.path_kind(exits), 1.0
@@ -259,10 +343,12 @@ class Vision:
             return R.SACRIFICE, red
         return R.UNKNOWN, score
 
-    # ---------- всё вместе ----------
-    def read(self, img, board: Board, column: float | None = None) -> Reading:
-        cells, scores = self.read_cells(img, board)
-        return Reading(board, cells, self.read_cards(img, board, column), scores)
+    def _classify_medal(self, patch):
+        kind, score = self.icons.match(patch)
+        if score >= MEDAL_MIN:
+            return kind, score
+        # не комната: усиление, замок и прочее; пустое место тёмное и ровное
+        return (R.UNKNOWN, score) if blob_score(patch) > BLOB_MIN else None
 
 
 def _subpixel(line, i):
@@ -276,20 +362,24 @@ def _subpixel(line, i):
 
 # Пол комнат и дорог коричневый, пустая клетка — почти чёрная с сизой сеткой.
 FLOOR_MIN = 9.0
-BLOB_MIN = 26.0
+BLOB_MIN = 22.0
+EMPTY_BLOB = 12.0
 CARD_FLOOR = 4.0
 CARD_FLAT = 9.0
-ARMS = {"UL": (-18, -15), "UR": (18, -15), "LR": (18, 15), "LL": (-18, 15)}  # рукава дороги на карте при шаге 60
-EMPTY_BLOB = 14.0
-_yy, _xx = np.mgrid[-36:37, -36:37].astype(np.float32)
-_FLOOR = ((abs(_xx) / 60 + abs(_yy) / 51.4 > .40) & (abs(_xx) / 60 + abs(_yy) / 51.4 < .55)).astype(np.uint8)
-_BLOB = ((_xx / 18) ** 2 + (_yy / 18) ** 2 < 1).astype(np.uint8)
+ARMS = {"UL": (-9, -8), "UR": (9, -8), "LR": (9, 8), "LL": (-9, 8)}  # рукава дороги на карте при шаге 30
+_yy, _xx = np.mgrid[-18:19, -18:19].astype(np.float32)
+_D = abs(_xx) / 30 + abs(_yy) / 25.7
+_FLOOR = (_D > .40) & (_D < .55)
+_BLOB = _xx ** 2 + _yy ** 2 < 81
+
+
+def _middle(patch):
+    c = patch.shape[0] // 2
+    return patch[c - 18:c + 19, c - 18:c + 19]
 
 
 def floor_score(patch) -> float:
-    if patch.shape[:2] != _FLOOR.shape:
-        patch = cv2.resize(patch, _FLOOR.shape[::-1])
-    px = patch[_FLOOR > 0].astype(np.float32)
+    px = _middle(patch)[_FLOOR].astype(np.float32)
     return float(np.median(px[:, 2] - px[:, 0]))
 
 
@@ -297,17 +387,15 @@ def path_exits(patch) -> list[str]:
     """Куда открыта дорога на карте. Пусто — это не дорога."""
     cy, cx = patch.shape[0] // 2, patch.shape[1] // 2
 
-    def brown(x, y, r=3):
+    def brown(x, y, r=1):
         px = patch[cy + y - r:cy + y + r + 1, cx + x - r:cx + x + r + 1].astype(np.float32)
         return float(np.median(px[..., 2] - px[..., 0]))
 
-    core = cv2.cvtColor(patch[cy - 6:cy + 7, cx - 6:cx + 7], cv2.COLOR_BGR2GRAY)
-    if brown(0, 0, 6) < CARD_FLOOR or core.std() > CARD_FLAT:
+    core = cv2.cvtColor(patch[cy - 3:cy + 4, cx - 3:cx + 4], cv2.COLOR_BGR2GRAY)
+    if brown(0, 0, 3) < CARD_FLOOR or core.std() > CARD_FLAT:
         return []  # в середине дороги ровный пол, у комнаты там иконка
     return [side for side, (dx, dy) in ARMS.items() if brown(dx, dy) >= CARD_FLOOR]
 
 
 def blob_score(patch) -> float:
-    if patch.shape[:2] != _BLOB.shape:
-        patch = cv2.resize(patch, _BLOB.shape[::-1])
-    return float(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)[_BLOB > 0].std())
+    return float(cv2.cvtColor(_middle(patch), cv2.COLOR_BGR2GRAY)[_BLOB].std())

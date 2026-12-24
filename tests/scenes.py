@@ -25,11 +25,12 @@ def _tile(img, board, cell, u):
     return tile, abs(xx) / u + abs(yy) / (u * V.RATIO) <= .97
 
 
-def full_screen(cells: dict, cards: list, size=(1920, 1080), u=52.0) -> np.ndarray:
+def full_screen(cells: dict, cards: list, size=(1920, 1080), u=None, medals=()) -> np.ndarray:
     """Кадр экрана храма целиком: поле по центру, карты слева."""
     w, h = size
+    u = u or V.U_PER_H * h
     k = u / GUIDE_BOARD.u
-    ox, oy = w / 2 - 4 * u, h / 2 - u * .3 + 4 * u * V.RATIO
+    ox, oy = w / 2 - 4 * u, h * V.CENTER_Y + 4 * u * V.RATIO
     m = np.float32([[k, 0, ox - GUIDE_BOARD.ox * k], [0, k, oy - GUIDE_BOARD.oy * k]])
     img = cv2.warpAffine(GUIDE, m, (w, h), flags=cv2.INTER_AREA if k < 1 else cv2.INTER_LINEAR)
     board = V.Board(ox, oy, u)
@@ -62,14 +63,26 @@ def full_screen(cells: dict, cards: list, size=(1920, 1080), u=52.0) -> np.ndarr
         hw, hh = int(95 * cu), int(66 * cu)
         mm = np.float32([[cu, 0, hw - src[0] * cu], [0, cu, hh - src[1] * cu]])
         tile = cv2.warpAffine(USER, mm, (2 * hw + 1, 2 * hh + 1), flags=cv2.INTER_AREA if cu < 1 else cv2.INTER_LINEAR)
-        c = (376 * cu, oy + (193 - USER_BOARD.oy) * cu + i * 137.1 * cu)
+        c = (V.CARD_X * u, oy + (193 - USER_BOARD.oy) * cu + i * 137.1 * cu)
         if kind != R.PATH:
             yy, xx = np.mgrid[-hh:hh + 1, -hw:hw + 1]
             tile[abs(xx) + abs(yy) * 1.15 < 40 * cu] = (22, 32, 40)
         put(c, tile, np.ones(tile.shape[:2]))
         if kind != R.PATH:
             put(c, icons[kind][..., :3], icons[kind][..., 3] / 255)
+    for i, kind in enumerate(medals):
+        c = (w - V.MEDAL_X[i % 2] * u, oy + (V.MEDAL_Y + i // 2 * V.SLOT) * u)
+        put(c, *_plain(room, floor))
+        put(c, icons[kind][..., :3], icons[kind][..., 3] / 255)
     return img
+
+
+def read(vision, img, board):
+    """Прочитать кадр так же, как это делает программа: по кускам."""
+    vision.forget()
+    vision.column = V.CARD_X
+    rects = vision.regions(board, img.shape[1], img.shape[0])
+    return vision.read({n: img[b:d, a:c] for n, (a, b, c, d) in rects.items()}, rects, board, img.shape[1])
 
 
 def _plain(room, floor):

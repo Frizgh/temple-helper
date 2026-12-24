@@ -13,6 +13,9 @@ from pathlib import Path
 os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"
 for _name in ("QT_SCALE_FACTOR", "QT_SCREEN_SCALE_FACTORS", "QT_FONT_DPI"):
     os.environ.pop(_name, None)
+# Считаем в один поток: лишние ядра нужны игре.
+for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_name] = "1"
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -24,7 +27,9 @@ from . import __version__, capture, layout  # noqa: E402
 from .advisor import Advisor  # noqa: E402
 from .overlay import PROBE, Mirror, Overlay, Scene, paint  # noqa: E402
 from .tracker import Tracker  # noqa: E402
-from .vision import Reading, Vision  # noqa: E402
+from .vision import PROBE_BOX, PROBE_MIN, Board, Vision, expected  # noqa: E402
+
+cv2.setNumThreads(1)
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config.json"
@@ -42,80 +47,97 @@ def load_config() -> dict:
 
 
 class Pipeline:
-    """Вся логика без окон и потоков: кадр на входе, сцена на выходе. Её же гоняют тесты."""
+    """Вся логика без окон и потоков. plan() говорит, какие куски экрана снять, feed() их разбирает.
+
+    Пока храм закрыт, нужен один маленький кусочек у входа. Снимать и читать весь экран не приходится.
+    """
 
     def __init__(self, config: dict | None = None):
         self.config = config if config is not None else {}
         self.vision = Vision()
         self.advisor = Advisor(self.config.get("layout_url") or layout.FINISHED_URL)
         self.tracker = Tracker()
-        self.board = None       # где поле сейчас
-        self.last = None        # где было в прошлый раз: там и проверяем в первую очередь
+        self.board: Board | None = None   # где поле сейчас; None — храм закрыт
         self.scene: Scene | None = None
+        self._active = False
         self._misses = 0
-        self._next_hint = self._next_full = 0.0
-        self._thumb = self._reading = None
-        self._reread = 0.0
+        self._fit = False
 
-    def rescan(self):
-        self.board = self.last = self.scene = self._thumb = self._reading = None
-        self._next_hint = self._next_full = 0.0
-        self.tracker.reset()
+    def home(self, size) -> Board:
+        """Где искать поле: по размеру окна или там, где его нашли по F9."""
+        saved = self.config.get("boards", {}).get(f"{size[0]}x{size[1]}")
+        return Board(*saved) if saved else expected(*size)
 
-    def step(self, frame: np.ndarray, now: float) -> Scene | None:
-        if not self._find(frame, now):
+    def plan(self, size) -> dict:
+        w, h = size
+        if self.board:
+            return self.vision.regions(self.board, w, h)
+        b, pad = self.home(size), .4
+        x0, x1, y0, y1 = PROBE_BOX
+        box = (max(int(b.ox + (x0 - pad) * b.u), 0), max(int(b.oy + (y0 - pad) * b.u), 0),
+               min(int(b.ox + (x1 + pad) * b.u), w), min(int(b.oy + (y1 + pad) * b.u), h))
+        return {"probe": box}
+
+    def feed(self, images: dict, rects: dict, size) -> Scene | None:
+        if self.board is None:
+            home = self.home(size)
+            if self.vision.probe(images["probe"], home, rects["probe"][:2]) >= PROBE_MIN:
+                self.board = home  # следующий снимок будет уже полным
+                self._misses, self._fit = 0, True
+            return None
+        img, corner = images["board"], rects["board"][:2]
+        if self._fit:
+            exact = self.vision.settle(img, self.board, corner)
+            if exact is None:
+                self.close()
+                return None
+            self.board, self._fit = exact, False
+            return None  # области уточнились, прочитаем со следующего снимка
+        if self.vision.probe(img, self.board, corner) < PROBE_MIN * .85:
+            self._misses += 1
+            if self._misses >= 3:
+                self.close()
             return self.scene
-        reading = self._read(frame, now)
-        kinds = [c.kind for c in reading.cards]
+        self._misses = 0
+        self._fit = False
+        return self._read(images, rects, size)
+
+    def _read(self, images, rects, size):
+        r = self.vision.read(images, rects, self.board, size[0])
+        if r.active != self._active:  # храм запустили или закрыли: это уже другая доска
+            self._active = r.active
+            self.tracker.reset()
+        keys = [c.key for c in r.cards]
         advice = self.scene.advice if self.scene else None
-        if self.tracker.update(reading.cells, kinds):
-            advice = self.advisor.advise(self.tracker.cells, self.tracker.cards)
+        if self.tracker.update(r.cells, keys):
+            advice = self.advisor.advise(self.tracker.cells, self.tracker.cards, r.active)
         if advice:
             # координаты карт берём свежие, пока на экране та же рука, что и в совете
-            cards = tuple(reading.cards) if kinds == self.tracker.cards or not self.scene else self.scene.cards
-            self.scene = Scene(self.board, cards, advice)
+            cards = tuple(r.cards) if keys == self.tracker.cards or not self.scene else self.scene.cards
+            scene = Scene(self.board, cards, advice)
+            if scene != self.scene:
+                self.scene = scene
         return self.scene
 
-    def _find(self, frame, now) -> bool:
-        known = self.board or self.last
-        found = self.vision.track(frame, known) if known else None
-        if found is None and self.board is None:
-            size = f"{frame.shape[1]}x{frame.shape[0]}"
-            hint = self.config.get("scale", {}).get(size)
-            if now >= self._next_full:      # полный перебор масштабов — дорого, поэтому редко
-                self._next_full, self._next_hint = now + (300 if hint else 20), now + 3
-                found = self.vision.locate(frame)
-            elif hint and now >= self._next_hint:
-                self._next_hint = now + 3
-                found = self.vision.locate(frame, hint)
-            if found:
-                self.config.setdefault("scale", {})[size] = round(found.u, 2)
+    def close(self):
+        self.board = self.scene = None
+        self.tracker.reset()
+        self.vision.forget()
+
+    def search(self, frame) -> bool:
+        """Полный поиск по кадру: долго, поэтому только по просьбе человека (F9)."""
+        self.close()
+        size = frame.shape[1], frame.shape[0]
+        found = self.vision.locate(frame)
         if found is None:
-            self._misses += 1
-            if self._misses >= 3 and self.board:  # экран храма закрыли
-                self.board = self.scene = self._thumb = self._reading = None
-                self.tracker.reset()
             return False
-        self._misses = 0
-        same = known and abs(found.ox - known.ox) < 1.5 and abs(found.oy - known.oy) < 1.5 and found.u == known.u
-        self.board = self.last = known if same else found
-        if not same:
-            self._thumb = None
+        self.config.setdefault("boards", {})[f"{size[0]}x{size[1]}"] = [
+            round(float(v), 2) for v in (found.ox, found.oy, found.u)]
         return True
 
-    def _read(self, frame, now) -> Reading:
-        """Если картинка не изменилась, повторно не распознаём (но раз в 3 с проверяем всё равно)."""
-        b = self.board
-        bottom = max([b.oy + 5 * b.u] + [c.y + 3.5 * b.u for c in (self._reading.cards if self._reading else [])])
-        x1, y1 = int(b.ox + 13.5 * b.u), int(bottom)  # до дальних углов (8, 0) и (8, 8) и место под новую карту
-        view = frame[:max(y1, 8), :max(x1, 8)]
-        thumb = cv2.resize(view, (max(view.shape[1] // 8, 1), max(view.shape[0] // 8, 1)),
-                           interpolation=cv2.INTER_AREA).astype(np.int16)
-        if (self._reading is None or self._thumb is None or self._thumb.shape != thumb.shape
-                or now >= self._reread or np.abs(thumb - self._thumb).max() > 10):
-            self._thumb, self._reread = thumb, now + 3
-            self._reading = self.vision.read(frame, self.board)
-        return self._reading
+
+def cut(frame, rects) -> dict:
+    return {n: frame[y0:y1, x0:x1] for n, (x0, y0, x1, y1) in rects.items()}
 
 
 class Log:
@@ -164,17 +186,20 @@ class Worker(QThread):
     probed = Signal(bool, bool)       # виден ли проверочный квадрат человеку и нашему захвату
     veil = Signal(int)                # номер запроса «спрячь подсказки на время снимка», 0 — «покажи»
 
+    IDLE, OPEN = 1.0, .45  # пауза между снимками, с: храм закрыт / открыт
+
     def __init__(self, config):
         super().__init__()
         self.config = config
         self.running = True
-        self.rescan = self.save_shot = self.blink = self.mirror = False
+        self.rescan = self.save_shot = self.blink = self.mirror = self.push = False
         self.probe_request = threading.Event()
         self.veiled = threading.Condition()
         self.veil_id = self.veil_done = 0
         self.shown = False
         self._calm = None  # как выглядел экран вместе с подсказками, когда всё было прочитано
         self._fresh = 0    # сколько ещё чистых снимков надо сделать
+        self._busy, self._ticks = 0.0, 0
 
     def run(self):
         try:
@@ -183,66 +208,107 @@ class Worker(QThread):
             traceback.print_exc()
             return
         print("Готово. Открой экран храма в игре.")
-        saved, last = json.dumps(self.config.get("scale")), None
+        last = advice = where = None
         while self.running:
             t = time.monotonic()
             try:
                 rect = grabber.rect()
+                size = rect[2], rect[3]
                 if self.probe_request.is_set():
                     self.probe_request.clear()
                     spot = (rect[0] + PROBE[0] + 8, rect[1] + PROBE[1] + 8, 16, 16)
                     self.probed.emit(is_magenta(grabber.grab_layered(spot)), is_magenta(grabber.grab(spot)))
-                if self.rescan:
-                    self.rescan = False
-                    self._fresh = 4
-                    pipe.rescan()
-                frame = self._grab(grabber, rect)
-                if frame is not None:
-                    scene = pipe.step(frame, t)
+                if self.rescan or self.save_shot:
+                    self._whole(grabber, pipe, rect)
+                rects = pipe.plan(size)
+                images = self._grab(grabber, rect, rects)
+                if images is not None:
+                    scene = pipe.feed(images, rects, size)
                     if (scene is not None) != self.shown:
                         self.shown = scene is not None
                         print("Храм виден, подсказки включены" if scene else "Экран храма закрыт")
-                    if scene and (not last or scene.advice is not last.advice):
+                    if scene and scene.advice is not advice:
+                        advice = scene.advice
                         detail(report(scene, pipe))
-                    if scene and self.mirror and scene != last:
-                        self.picture.emit(to_image(frame), scene)
-                    last = scene
-                    self.scene.emit(scene, rect)
-                    if self.save_shot:
-                        self.save_shot = False
-                        self._save(frame, scene)
-                if json.dumps(self.config.get("scale")) != saved:
-                    saved = json.dumps(self.config.get("scale"))
-                    CONFIG.write_text(json.dumps(self.config, ensure_ascii=False, indent=2), encoding="utf8")
+                    if scene is not last or rect != where:
+                        self.scene.emit(scene, rect)
+                    if scene and self.mirror and (self.push or scene is not last):
+                        self.push = False
+                        self.picture.emit(to_image(self._clean(grabber, rect, {"all": (0, 0, *size)})["all"]), scene)
+                    last, where = scene, rect
             except Exception:
                 traceback.print_exc()
                 time.sleep(1)
-            pause = .35 if pipe.board else .7
-            time.sleep(max(.05, pause - (time.monotonic() - t)))
+            self._cost(time.monotonic() - t, pipe.board is not None)
+            pause = .12 if pipe.board and not pipe.scene else self.OPEN if pipe.board else self.IDLE
+            self._sleep(pause)
 
-    def _grab(self, grabber, rect):
-        """Чистый снимок. None — читать нечего: на экране ничего не изменилось."""
+    def _sleep(self, pause):
+        """Спим короткими кусками, чтобы сразу откликаться на клавиши и выход."""
+        end = time.monotonic() + pause
+        while self.running and time.monotonic() < end:
+            if self.rescan or self.save_shot or self.probe_request.is_set():
+                return
+            time.sleep(.05)
+
+    def _cost(self, spent, is_open):
+        """Раз в минуту пишем в журнал, сколько времени съедает программа."""
+        self._busy += spent
+        self._ticks += 1
+        if self._ticks >= (130 if is_open else 60):
+            detail(f"нагрузка: {self._busy / self._ticks * 1000:.0f} мс на проверку, храм {'открыт' if is_open else 'закрыт'}")
+            self._busy, self._ticks = 0.0, 0
+
+    def _whole(self, grabber, pipe, rect):
+        """Редкие дела, которым нужен весь экран: поиск поля (F9) и снимок (F7)."""
+        frame = self._clean(grabber, rect, {"all": (0, 0, rect[2], rect[3])})["all"]
+        if self.save_shot:
+            self.save_shot = False
+            self._save(frame, pipe.scene)
+        if self.rescan:
+            self.rescan = False
+            self._fresh = 4
+            if pipe.search(frame):
+                print("Поле найдено")
+                CONFIG.write_text(json.dumps(self.config, ensure_ascii=False, indent=2), encoding="utf8")
+            else:
+                print("Поля на экране нет: открой экран храма и нажми F9 ещё раз")
+
+    @staticmethod
+    def _shoot(grabber, rect, rects):
+        return {n: grabber.grab((rect[0] + x0, rect[1] + y0, x1 - x0, y1 - y0))
+                for n, (x0, y0, x1, y1) in rects.items()}
+
+    def _grab(self, grabber, rect, rects):
+        """Снимки областей. None — на экране ничего не изменилось, читать нечего."""
         if not (self.blink and self.shown):
-            return grabber.grab(rect)
+            return self._shoot(grabber, rect, rects)
         # Наши подсказки попадают в снимок. Прячем их, только когда на экране что-то поменялось.
-        look = grabber.grab(rect)[::8, ::8].astype(np.int16)
-        if not self.save_shot and self._fresh <= 0:
+        look = {n: img[::8, ::8].astype(np.int16) for n, img in self._shoot(grabber, rect, rects).items()}
+        if self._fresh <= 0:
             if self._calm is None:
                 self._calm = look
                 return None
-            if look.shape == self._calm.shape and (np.abs(look - self._calm).max(2) > 24).mean() < .0004:
+            if look.keys() == self._calm.keys() and all(
+                    a.shape == self._calm[n].shape and (np.abs(a - self._calm[n]).max(2) > 24).mean() < .0006
+                    for n, a in look.items()):
                 return None
             self._fresh = 4  # нужно несколько кадров подряд: трекер ждёт подтверждения
         self._fresh -= 1
         self._calm = None
+        return self._clean(grabber, rect, rects)
+
+    def _clean(self, grabber, rect, rects):
+        """Снимок без наших подсказок."""
+        if not (self.blink and self.shown):
+            return self._shoot(grabber, rect, rects)
         self.veil_id += 1
         self.veil.emit(self.veil_id)
         try:
             with self.veiled:
-                if not self.veiled.wait_for(lambda: self.veil_done == self.veil_id, .5):
-                    return None  # окно не успело спрятаться: такой кадр читать нельзя
+                self.veiled.wait_for(lambda: self.veil_done == self.veil_id, .5)
             time.sleep(.06)  # Windows ещё должен перерисовать экран
-            return grabber.grab(rect)
+            return self._shoot(grabber, rect, rects)
         finally:
             self.veil.emit(0)
 
@@ -264,7 +330,7 @@ class Worker(QThread):
 
 def report(scene, pipe) -> str:
     b, a = scene.board, scene.advice
-    cards = [f"{c.kind}({c.score:.2f})" for c in scene.cards]
+    cards = [f"{c.key}({c.score:.2f})" for c in scene.cards]
     cells = " ".join(f"{x}{y}:{k}" for (x, y), k in sorted(pipe.tracker.cells.items()))
     moves = "; ".join(f"{m.card + 1}->{m.cell} {m.why}" for m in a.moves)
     return f"поле u={b.u:.1f} вход=({b.ox:.0f},{b.oy:.0f}) {b.score:.2f} | карты {cards} | {cells} | {a.title}: {moves}"
@@ -282,29 +348,38 @@ class Controller(QObject):
         self.worker.probed.connect(self.on_probed)
         self.worker.veil.connect(self.on_veil)
         self.rect = None
+        self.pending: Scene | None = None  # последняя сцена от рабочего потока
         self.keys = {}
         self.tries = 0
         self.ready = not capture.WINDOWS  # до проверки ничего не рисуем, иначе прочитаем сами себя
-        self.window.show()
-        self.worker.start(QThread.LowPriority)  # игра важнее
-        self.timer = QTimer(self, interval=40, timeout=self.poll_keys)
+        capture.be_gentle()
+        self.worker.start(QThread.LowPriority)
+        self.timer = QTimer(self, interval=60, timeout=self.poll_keys)
         self.timer.start()
-        self.top = QTimer(self, interval=1000, timeout=self.raise_overlay)
-        self.top.start()
-        if capture.WINDOWS:
-            QTimer.singleShot(600, self.probe)
+        self.top = QTimer(self, interval=1500, timeout=self.raise_overlay)
 
     def raise_overlay(self):
-        if self.window.enabled:
+        if self.window.isVisible():
             capture.keep_on_top(int(self.window.winId()))
+
+    def refresh(self):
+        """Окно поверх игры существует, только пока есть что показать: пустое тоже отнимало бы кадры."""
+        want = self.window.probe or bool(self.ready and self.pending and self.window.enabled)
+        self.window.set_scene(self.pending if self.ready else None)
+        if want and not self.window.isVisible():
+            self.window.setGeometry(*self.rect)
+            self.window.show()
+            self.raise_overlay()
+            self.top.start()
+        elif not want and self.window.isVisible():
+            self.window.hide()
+            self.top.stop()
 
     # Проверяем делом: рисуем квадрат и смотрим, есть ли он на экране и попадает ли в наши снимки.
     def probe(self):
-        if self.rect is None:  # первого кадра ещё не было
-            QTimer.singleShot(300, self.probe)
-            return
         self.tries += 1
         self.window.probe = True
+        self.refresh()
         self.window.repaint()
         self.raise_overlay()
         QTimer.singleShot(250, lambda: self.worker.probe_request.set())
@@ -312,37 +387,44 @@ class Controller(QObject):
     def on_probed(self, seen, captured):
         if self.ready:
             return
-        detail(f"проверка {self.tries}: виден={seen} в снимке={captured}; {capture.describe(int(self.window.winId()))}")
-        if not (seen or captured) and self.tries < 5:
+        full = capture.exclusive_fullscreen()
+        detail(f"проверка {self.tries}: виден={seen} в снимке={captured} полный экран={full}; "
+               f"{capture.describe(int(self.window.winId()))}")
+        if not (seen or captured) and self.tries < 4:
             self.window.hide()
-            self.window.show()
-            self.window.setGeometry(*self.rect)
-            QTimer.singleShot(300, self.probe)
+            QTimer.singleShot(200, self.probe)
             return
         self.window.probe = False
-        self.window.repaint()
         self.worker.blink = captured
         self.ready = True
-        if seen or captured:
+        self.refresh()
+        self.window.repaint()
+        if full:
+            print("ВНИМАНИЕ: игра в режиме Fullscreen, поверх неё ничего не видно. "
+                  "Включи в настройках игры Windowed Fullscreen, а пока открываю подсказки отдельным окном")
+            self.show_mirror(True)
+        elif seen or captured:
             print("Проверка: оверлей виден на экране")
         else:
             print("Оверлей поверх игры не показывается. Открываю подсказки в отдельном окне: поставь его рядом с игрой")
             self.show_mirror(True)
 
     def show_mirror(self, on):
-        self.worker.mirror = on
         self.mirror.setVisible(on)
         if on:
             capture.hide_from_capture(int(self.mirror.winId()))  # чтобы не мешало, если лежит поверх игры
-            self.worker.rescan = True  # сразу прислать картинку
+        self.worker.mirror = self.worker.push = on
 
     def on_scene(self, scene, rect):
         if rect != self.rect:
             self.rect = rect
-            self.window.setGeometry(*rect)
             detail(f"окно игры: {rect}")
-        if self.ready:
-            self.window.set_scene(scene)
+            if self.window.isVisible():
+                self.window.setGeometry(*rect)
+        self.pending = scene
+        if scene and not self.ready and self.tries == 0:
+            self.probe()  # проверяем окно, когда храм открыли впервые
+        self.refresh()
 
     def on_veil(self, request):
         self.window.veiled = bool(request)
@@ -366,11 +448,11 @@ class Controller(QObject):
             self.worker.save_shot = True
         if self.pressed(VK_F8):
             self.window.enabled = not self.window.enabled
-            self.window.update()
+            self.refresh()
             print("Подсказки поверх игры:", "включены" if self.window.enabled else "скрыты (F8 — вернуть)")
         if self.pressed(VK_F9):
             self.worker.rescan = True
-            print("Ищу поле заново")
+            print("Ищу поле на экране, это займёт несколько секунд")
         if self.pressed(VK_F10) and capture.key_down(VK_SHIFT):
             self.app.quit()
 
@@ -408,9 +490,13 @@ def annotate(src: str, dst: str) -> int:
     if img is None:
         print("Не удалось открыть картинку")
         return 1
-    pipe = Pipeline()
-    pipe.step(img, 0.0)
-    scene = pipe.step(img, 1.0)
+    pipe, size, scene = Pipeline(), (img.shape[1], img.shape[0]), None
+    for attempt in range(2):
+        for _ in range(5):
+            rects = pipe.plan(size)
+            scene = pipe.feed(cut(img, rects), rects, size)
+        if scene or attempt or not pipe.search(img):  # обрезанный скриншот: ищем поле перебором
+            break
     if scene is None:
         print("Поле храма на картинке не найдено")
         return 1
