@@ -236,7 +236,9 @@ def _panel(p, s: Scene):
         if saved:
             keep = ", ".join(R.NAMES[m.kind][0] for m in saved)
             rows.append((f"Береги медальоны {saved[0].why}: {keep}", QColor(GOLD), px * .95, False))
-    rows += [(t, QColor(GOLD), px * .95, False) for t in adv.notes]
+    for t in adv.notes:
+        done = t.startswith("Ставить больше нечего")
+        rows.append((t, color(0) if done else QColor(GOLD), px * (1.05 if done else .95), done))
 
     _draw_table(p, s, rows, px)
 

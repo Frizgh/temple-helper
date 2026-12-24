@@ -11,6 +11,7 @@ import numpy as np
 from temple_helper import app as A
 from temple_helper import layout as L
 from temple_helper import rooms as R
+from temple_helper import vision as V
 from tests import scenes as S
 
 
@@ -37,6 +38,57 @@ class PipelineTest(unittest.TestCase):
                 rects = pipe.plan(size)
                 pipe.feed(A.cut(frame, rects), rects, size)
         self.assertEqual(pipe.tracker.cells.get((8, 0)), R.SMITHY)
+
+
+    def test_hints_survive_placing_whole_hand(self):
+        """Карту тащат, ставят, кнопка внизу краснеет, колода сдвигается: подсказки не пропадают."""
+        size = (1920, 1080)
+        board = {c: R.PATH for c in L.SNAKE_ROAD[:3]} | {(7, 1): R.ARCHITECT}
+        hand, medals = [R.PATH, R.VAULT, R.GOLEM, R.ARMOURY], [R.SMITHY, R.GOLEM]
+        pipe = A.Pipeline()
+
+        def show(cells, cards, red, shift=0, times=3):
+            img = S.full_screen(cells, cards, size, None, medals)
+            b = V.expected(*size)
+            if red:
+                x0, y0, x1, y1 = V.Vision.regions(b, *size)["button"]
+                img[y0:y1, x0:x1] = (17, 17, 69)
+            if shift:
+                w, y0, y1 = int(9 * b.u), int(b.oy - 10 * b.u), int(b.oy + 6 * b.u)
+                deck = img[y0:y1 - shift, :w].copy()
+                img[y0:y1, :w] = 0
+                img[y0 + shift:y1, :w] = deck
+            for _ in range(times):
+                rects = pipe.plan(size)
+                scene = pipe.feed(A.cut(img, rects), rects, size)
+            return scene
+
+        scene, placed = show(board, hand, False, times=5), 0
+        while any(not m.medal for m in scene.advice.moves):
+            move = next(m for m in scene.advice.moves if not m.medal)
+            rest = hand[:move.card] + hand[move.card + 1:]
+            dragging = show(board, rest, placed > 0)          # карта под курсором, на поле пока ничего
+            self.assertEqual(dragging.advice.moves, scene.advice.moves)
+            board = board | {move.cell: R.base(move.kind)}
+            hand, placed = rest, placed + 1
+            scene = show(board, hand, True, shift=20 * placed)
+            self.assertIsNotNone(scene)
+            self.assertFalse(any("запущен" in n for n in scene.advice.notes), scene.advice.notes)
+            self.assertEqual(sum(not m.medal for m in scene.advice.moves + scene.advice.skipped), len(hand))
+        self.assertGreaterEqual(placed, 3)
+        self.assertTrue(any("запускай храм" in n for n in scene.advice.notes))
+
+    def test_running_temple_shows_no_moves(self):
+        """Храм запущен: кнопка красная, карт на руках не было."""
+        size, pipe = (1920, 1080), A.Pipeline()
+        img = S.full_screen({c: R.PATH for c in L.SNAKE_ROAD}, [], size, None, [R.SMITHY])
+        x0, y0, x1, y1 = V.Vision.regions(V.expected(*size), *size)["button"]
+        img[y0:y1, x0:x1] = (17, 17, 69)
+        for _ in range(8):
+            rects = pipe.plan(size)
+            scene = pipe.feed(A.cut(img, rects), rects, size)
+        self.assertEqual(scene.advice.moves, [])
+        self.assertTrue(any("запущен" in n for n in scene.advice.notes))
 
 
 class AppTest(unittest.TestCase):

@@ -143,6 +143,8 @@ class Advisor:
         adv.skipped += [Move(i, k, None, "эта форма дороги сейчас никуда не подходит" if R.base(k) == R.PATH
                              else "не нужна сейчас, слева места нет") for i, k in left]
         adv.skipped.sort(key=lambda m: m.card)
+        if not adv.moves:
+            adv.notes.append("Ставить больше нечего — запускай храм")
 
         adv.route = self._route_ahead(dict(cells) | {L.ENTRY: R.PATH}, step)
         ahead = {1: self.outer, 2: self.outer, 3: self.inner + self.start}[step]

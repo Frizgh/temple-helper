@@ -154,7 +154,6 @@ class Vision:
         self.empty = cv2.cvtColor(_load("empty.png"), cv2.COLOR_BGR2GRAY)
         self.empty_mask = (_load("empty_mask.png", cv2.IMREAD_GRAYSCALE) > 127).astype(np.uint8)
         self.icons = Icons()
-        self.column = CARD_X  # столбец карт в долях u; уточняется, если карт на обычном месте нет
         self.forget()
 
     def forget(self):
@@ -273,21 +272,11 @@ class Vision:
                         clear.add((x, y))
                     elif kind != R.EMPTY:
                         cells[(x, y)] = kind
-        def hand():
-            for i in range(8):
-                x, y = self.column * board.u, board.oy + (CARD_Y + i * SLOT) * board.u
-                p = patch("cards", x, y, 56)
-                got = self._cached(("card", i), p, self._classify_slot) if p is not None else None
-                if got:
-                    yield Card(got[0], x + got[2] / k, y + got[3] / k, got[1])
-
-        cards = list(hand())
-        if not cards and "cards" in small:
-            strip, ox, _ = small["cards"]
-            x = self._cached("column", strip, self._find_column)
-            if x is not None and abs((ox + x / k) / board.u - self.column) > .1:
-                self.column = (ox + x / k) / board.u
-                cards = list(hand())
+        cards = []
+        if "cards" in small:
+            strip, ox, oy = small["cards"]
+            for kind, score, x, y in self._cached("hand", strip, self._read_hand):
+                cards.append(Card(kind, ox + x / k, oy + y / k, score))
         for i in range(6):
             x, y = w - MEDAL_X[i % 2] * board.u, board.oy + (MEDAL_Y + i // 2 * SLOT) * board.u
             p = patch("medals", x, y, 20)
@@ -321,25 +310,26 @@ class Vision:
             return R.EMPTY, floor
         return (R.UNKNOWN, score) if blob > BLOB_MIN else (R.PATH, floor)
 
-    def _find_column(self, strip):
-        """Где в полосе слева стоят карты: x самой похожей рамки или None."""
+    def _read_hand(self, strip):
+        """Все карты в полосе слева, где бы они ни стояли: после постановки колода может сдвинуться."""
         q = _ncc(strip, self.frame, self.frame_mask)
         if q is None:
-            return None
-        _, v, _, (px, _) = cv2.minMaxLoc(q)
-        return px + self.frame.shape[1] // 2 if v >= FRAME_MIN else None
-
-    def _classify_slot(self, patch):
-        """Место под карту: (тип, отклик, сдвиг x, сдвиг y) или None, если карты нет."""
-        q = _ncc(patch, self.frame, self.frame_mask)
-        if q is None:
-            return None
-        _, v, _, (px, py) = cv2.minMaxLoc(q)
-        if v < FRAME_MIN:
-            return None
-        cx, cy, half = px + self.frame.shape[1] // 2, py + self.frame.shape[0] // 2, 20
-        kind, score = self._classify_card(patch[max(cy - half, 0):cy + half + 1, max(cx - half, 0):cx + half + 1])
-        return kind, score, cx - patch.shape[1] // 2, cy - patch.shape[0] // 2
+            return []
+        h, w = self.frame.shape[:2]
+        found, q = [], q.copy()
+        while len(found) < 12:
+            _, v, _, (px, py) = cv2.minMaxLoc(q)
+            if v < FRAME_MIN:
+                break
+            if not found or abs(px - found[0][0]) <= 3:  # карты всегда в одном столбце
+                found.append((px, py))
+            q[max(py - 45, 0):py + 46, max(px - 45, 0):px + 46] = -1
+        out = []
+        for px, py in sorted(found, key=lambda c: c[1]):
+            cx, cy, half = px + w // 2, py + h // 2, 20
+            kind, score = self._classify_card(strip[max(cy - half, 0):cy + half + 1, max(cx - half, 0):cx + half + 1])
+            out.append((kind, score, cx, cy))
+        return out
 
     def _classify_card(self, patch):
         kind, score = self.icons.match(patch)

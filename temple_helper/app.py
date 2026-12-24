@@ -60,7 +60,7 @@ class Pipeline:
         self.tracker = Tracker()
         self.board: Board | None = None   # где поле сейчас; None — храм закрыт
         self.scene: Scene | None = None
-        self._active = False
+        self._active = self._dealt = False
         self._misses = 0
         self._fit = False
 
@@ -105,14 +105,18 @@ class Pipeline:
 
     def _read(self, images, rects, size):
         r = self.vision.read(images, rects, self.board, size[0])
-        if r.active != self._active:  # храм запустили или закрыли: это уже другая доска
-            self._active = r.active
+        # Кнопка внизу красная и у запущенного храма, и сразу после постановки первой карты.
+        # Если карты на руках (или были, пока экран открыт) — храм ещё не запущен, ставить можно.
+        self._dealt = self._dealt or any(not c.medal for c in r.cards)
+        active = r.active and not self._dealt
+        if active != self._active:
+            self._active = active
             self.tracker.reset()
         keys = [c.key for c in r.cards]
         advice = self.scene.advice if self.scene else None
         if self.tracker.update(r.cells, keys, r.clear):
-            advice = self.advisor.advise(self.tracker.cells, self.tracker.cards, r.active)
-        if advice:
+            advice = self.advisor.advise(self.tracker.cells, self.tracker.cards, active)
+        if advice and self.tracker.cells is not None:
             # координаты карт берём свежие, пока на экране та же рука, что и в совете
             cards = tuple(r.cards) if keys == self.tracker.cards or not self.scene else self.scene.cards
             scene = Scene(self.board, cards, advice, dict(self.tracker.cells), self.advisor.plan)
@@ -122,6 +126,7 @@ class Pipeline:
 
     def close(self):
         self.board = self.scene = None
+        self._active = self._dealt = False
         self.tracker.reset()
         self.vision.forget()
 

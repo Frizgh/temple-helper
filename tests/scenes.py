@@ -80,7 +80,6 @@ def full_screen(cells: dict, cards: list, size=(1920, 1080), u=None, medals=()) 
 def read(vision, img, board):
     """Прочитать кадр так же, как это делает программа: по кускам."""
     vision.forget()
-    vision.column = V.CARD_X
     rects = vision.regions(board, img.shape[1], img.shape[0])
     return vision.read({n: img[b:d, a:c] for n, (a, b, c, d) in rects.items()}, rects, board, img.shape[1])
 
