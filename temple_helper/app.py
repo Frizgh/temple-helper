@@ -110,7 +110,7 @@ class Pipeline:
             self.tracker.reset()
         keys = [c.key for c in r.cards]
         advice = self.scene.advice if self.scene else None
-        if self.tracker.update(r.cells, keys):
+        if self.tracker.update(r.cells, keys, r.clear):
             advice = self.advisor.advise(self.tracker.cells, self.tracker.cards, r.active)
         if advice:
             # координаты карт берём свежие, пока на экране та же рука, что и в совете

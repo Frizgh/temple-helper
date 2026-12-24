@@ -32,7 +32,9 @@ PROBE_MIN = 0.55
 ICON_MIN = 0.60        # ниже — «не распознано»
 MEDAL_MIN = 0.72       # у медальонов строже: стрелки усиления отдалённо похожи на броню
 FRAME_MIN = 0.62
+EMPTY_MIN = 0.38       # сходство с пустой клеткой: у пустых от 0,52, у занятых и закрытых до 0,16
 RED_MIN = 0.015        # у карты Sacrifice Room ярко-красного ~3 %, у прочих до 0,1 %
+CLEAR = "clear"        # клетка точно пуста
 CHANGED = 14           # насколько должна измениться картинка клетки, чтобы читать её заново
 
 
@@ -80,6 +82,7 @@ class Reading:
     cells: R.Grid = field(default_factory=dict)
     cards: list[Card] = field(default_factory=list)
     active: bool = False  # храм уже запущен: ставить ничего нельзя
+    clear: frozenset = frozenset()  # клетки, которые точно пусты (а не закрыты чем-то)
 
 
 def _load(name, flag=cv2.IMREAD_COLOR):
@@ -148,6 +151,8 @@ class Vision:
         self.nook = _resize(walls[c:d, a:b], .5), (_resize(mask[c:d, a:b], .5) > 127).astype(np.uint8)
         self.frame = _load("card_frame.png")
         self.frame_mask = (_load("card_mask.png", cv2.IMREAD_GRAYSCALE) > 127).astype(np.uint8)
+        self.empty = cv2.cvtColor(_load("empty.png"), cv2.COLOR_BGR2GRAY)
+        self.empty_mask = (_load("empty_mask.png", cv2.IMREAD_GRAYSCALE) > 127).astype(np.uint8)
         self.icons = Icons()
         self.column = CARD_X  # столбец карт в долях u; уточняется, если карт на обычном месте нет
         self.forget()
@@ -258,13 +263,15 @@ class Vision:
                                           cv2.BORDER_REPLICATE)
             return part
 
-        cells = {}
+        cells, clear = {}, set()
         for y in range(9):
             for x in range(9):
                 p = patch("board", *board.center((x, y)), 18)
                 if p is not None:
                     kind = self._cached((x, y), p, self._classify_cell)[0]
-                    if kind != R.EMPTY:
+                    if kind == CLEAR:
+                        clear.add((x, y))
+                    elif kind != R.EMPTY:
                         cells[(x, y)] = kind
         def hand():
             for i in range(8):
@@ -288,7 +295,7 @@ class Vision:
             if got:
                 cards.append(Card(got[0], x, y, got[1], medal=True))
         b, _, r = np.median(images["button"].reshape(-1, 3), 0) if "button" in images else (1, 1, 1)
-        return Reading(board, cells, cards, bool(r > 1.8 * b and r > 40))
+        return Reading(board, cells, cards, bool(r > 1.8 * b and r > 40), frozenset(clear))
 
     def _cached(self, key, patch, classify):
         old = self._cache.get(key)
@@ -300,9 +307,13 @@ class Vision:
         return got
 
     def _classify_cell(self, patch):
+        q = _ncc(cv2.copyMakeBorder(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY), 1, 1, 1, 1, cv2.BORDER_REPLICATE),
+                 self.empty, self.empty_mask)
+        if q.max() > EMPTY_MIN:
+            return CLEAR, float(q.max())
         floor, blob = floor_score(patch), blob_score(patch)
         if floor < FLOOR_MIN and blob < EMPTY_BLOB:
-            return R.EMPTY, floor  # пустых клеток большинство, иконки на них не примеряем
+            return R.EMPTY, floor  # чем-то закрыта: ни рисунка пустой клетки, ни пола
         kind, score = self.icons.match(patch)
         if score >= ICON_MIN:
             return kind, score

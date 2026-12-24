@@ -62,6 +62,13 @@ class RealScreens(unittest.TestCase):
         self.assertEqual(r.cells[(2, 4)], R.ALCHEMY)
         self.assertEqual({r.cells[(3, y)] for y in (5, 6, 7)}, {R.VAULT})
 
+    def test_empty_cells_are_recognised_for_sure(self):
+        for img in (S.USER, S.GUIDE, cv2.imread(str(S.DATA / "user_2.png")), cv2.imread(str(S.DATA / "user_3.png"))):
+            r = S.read(self.v, img, self.v.locate(img))
+            self.assertFalse(r.clear & set(r.cells))
+            seen = {c for c in ((x, y) for x in range(8) for y in range(3, 9)) if c not in r.cells}
+            self.assertGreater(len(r.clear & seen), .85 * len(seen))
+
     def test_probe_ignores_other_screens(self):
         guess = V.expected(1920, 1080)
         noise = np.random.default_rng(2).integers(0, 255, (1080, 1920, 3), dtype=np.uint8)

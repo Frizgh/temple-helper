@@ -14,7 +14,7 @@ from .vision import ASSETS, Board, Card
 
 # Цвет пары «карта — клетка» по порядку установки. Красный занят под «не ставить».
 COLORS = ["#3DFF6E", "#35D6FF", "#FFE14D", "#FF6BF2", "#FF9A3D", "#A89BFF", "#FFFFFF", "#7DFFD9"]
-RED, GOLD, VIOLET, ROAD = "#FF4040", "#FFC94D", "#C77DFF", "#F2F2F2"
+RED, GOLD, VIOLET, ROAD, TAIL = "#FF4040", "#FFC94D", "#C77DFF", "#F2F2F2", "#FFC94D"
 
 
 @dataclass(frozen=True)
@@ -178,22 +178,24 @@ def _future(p, s: Scene, line):
             r = u * .27
             p.drawImage(QRectF(x - r, y - r, 2 * r, 2 * r), _icon(kind))
     p.restore()
-    if not adv.route:
-        return
-    col = QColor(ROAD)
-    built = {L.ENTRY}
-    p.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 150), line * .8, Qt.DashLine, Qt.RoundCap))
-    done = {c for c, k in s.cells.items() if k == R.PATH} | built
-    for c in adv.route:  # каждый кусок тянется от уже проложенного соседа
-        prev = next((n for n in R.neighbours(c) if n in done), None)
+    # Линия идёт по порядку: от уже лежащей дороги, дальше от клетки к клетке маршрута.
+    laid = {c for c, k in s.cells.items() if k == R.PATH} | {L.ENTRY}
+    drawn: list = []
+    for c in adv.route:
+        near = R.neighbours(c)
+        prev = next((d for d in reversed(drawn) if d in near), None) or next((n for n in near if n in laid), None)
+        tail = c in L.LURE_BRANCHES
+        col = QColor(TAIL if tail else ROAD)
         if prev:
-            p.drawLine(QPointF(*b.center(prev)), QPointF(*b.center(c)))
-        done.add(c)
+            for q, w in ((QColor(0, 0, 0, 150), line * 1.9), (col, line * (.7 if tail else 1.15))):
+                p.setPen(QPen(q, w, Qt.DashLine if tail else Qt.SolidLine, Qt.RoundCap))
+                p.drawLine(QPointF(*b.center(prev)), QPointF(*b.center(c)))
+        drawn.append(c)
     p.setPen(Qt.NoPen)
-    p.setBrush(QColor(col.red(), col.green(), col.blue(), 170))
     for c in adv.route:
         if c not in now:
-            p.drawEllipse(QPointF(*b.center(c)), u * .09, u * .09)
+            p.setBrush(QColor(TAIL if c in L.LURE_BRANCHES else ROAD))
+            p.drawEllipse(QPointF(*b.center(c)), u * .08, u * .08)
 
 
 def _architect(p, b: Board, adv: Advice, line):
@@ -219,8 +221,9 @@ def _panel(p, s: Scene):
     elif adv.architect:
         rows.append(("Архитектор не на месте", QColor(RED), px, True))
     if s.plan and adv.step == 1:
-        rows.append(("Белый пунктир — временная дорога, чтобы архитектор встал в жёлтую клетку. В готовом храме "
-                     "её не будет. Готовый храм: F5", QColor("#D8D8D8"), px * .95, False))
+        rows.append(("Белая линия — основная дорога, вдоль неё по краю потом встанет змейка. "
+                     "Готовый храм: F5", QColor(ROAD), px * .95, False))
+        rows.append(("Жёлтые хвосты — только чтобы архитектор встал в жёлтую клетку", QColor(TAIL), px * .95, False))
     if adv.step > 1:
         rows.append((f"Край змеи: {adv.progress[0]} из {adv.progress[1]}", QColor("#D8D8D8"), px, False))
     for n, m in enumerate(adv.moves):

@@ -88,7 +88,7 @@ class Advisor:
         ok = arch == L.ARCHITECT_SPOT
         built = sum(self._built(grid, c) for c in self.outer)
         if not ok and self._front(grid) < STARTED:
-            step, title = 1, "Шаг 1 из 3: дорога для архитектора"
+            step, title = 1, "Шаг 1 из 3: дорога и архитектор"
         elif built < len(self.outer):
             step, title = 2, "Шаг 2 из 3: змея Smithy / Golem Works"
         else:
@@ -145,7 +145,7 @@ class Advisor:
         adv.skipped.sort(key=lambda m: m.card)
 
         adv.route = self._route_ahead(dict(cells) | {L.ENTRY: R.PATH}, step)
-        ahead = {1: [], 2: self.outer, 3: self.inner + self.start}[step]
+        ahead = {1: self.outer, 2: self.outer, 3: self.inner + self.start}[step]
         adv.ghost = {c: self.plan[c] for c in ahead if not self._built(cells, c)}
         self._diagnose(adv, dict(cells) | {L.ENTRY: R.PATH}, cards)
         return adv
@@ -192,14 +192,15 @@ class Advisor:
             if road:
                 c = self._next_road(grid, self.lure, kind)
                 if c:
-                    yield (1, 0), c, "дорога для архитектора" if c in self.lure else self._around(grid), False
+                    yield (1, 0), c, ("хвост для архитектора" if c in L.LURE_BRANCHES else "основная дорога")\
+                        if c in self.lure else self._around(grid), False
             else:
                 yield from self._from_entry(grid, kind)
         else:
             if road:
                 c = self._next_road(grid, self._needed_road(grid), kind)
                 if c:
-                    yield (1, 0), c, "дорога к змее" if c in self.road_pos else self._around(grid), False
+                    yield (1, 0), c, "основная дорога" if c in self.road_pos else self._around(grid), False
             else:
                 yield from self._from_entry(grid, kind)
                 yield from self._snake(grid, kind)
@@ -425,7 +426,7 @@ class Advisor:
             if adv.architect is None:
                 adv.notes.append("Архитектора на поле не видно")
             if adv.route:
-                adv.notes.append(f"Осталось временной дороги: {len(adv.route)}")
+                adv.notes.append(f"Осталось дороги: {len(adv.route)}")
         else:
             gap, front = self._gap(grid), self._front(grid)
             if not adv.architect_ok:

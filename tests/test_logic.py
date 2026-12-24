@@ -247,6 +247,15 @@ class TrackerTest(unittest.TestCase):
         self.assertTrue(any([self.t.update(gone, [P, S, G]) for _ in range(30)]))
         self.assertEqual(self.t.cells, gone)
 
+    def test_ghost_road_is_forgotten_at_once(self):
+        """Ложная дорога у Атзири: клетка точно пуста, значит, память ошиблась."""
+        t = Tracker()
+        for _ in range(2):
+            t.update(self.cells | {(4, 0): P}, [P, S])
+        self.assertIn((4, 0), t.cells)
+        self.assertTrue(any([t.update(self.cells, [P, S], {(4, 0), (5, 0)}) for _ in range(2)]))
+        self.assertEqual(t.cells, self.cells)
+
     def test_reordered_hand_updates(self):
         self.assertTrue(self.feed(self.cells, [G, P, S]))
         self.assertEqual(self.t.cards, [G, P, S])
