@@ -1,0 +1,192 @@
+"""Рисование подсказок. paint() работает и в окне поверх игры, и на картинке (--image)."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen, QPolygonF
+from PySide6.QtWidgets import QWidget
+
+from . import layout as L
+from . import rooms as R
+from .advisor import Advice
+from .vision import RATIO, Board, Card
+
+# Цвет пары «карта — клетка» по порядку установки. Красный занят под «не ставить».
+COLORS = ["#3DFF6E", "#35D6FF", "#FFE14D", "#FF6BF2", "#FF9A3D", "#A89BFF", "#FFFFFF", "#7DFFD9"]
+RED, GOLD, VIOLET = "#FF4040", "#FFC94D", "#C77DFF"
+
+
+@dataclass(frozen=True)
+class Scene:
+    board: Board
+    cards: tuple[Card, ...]
+    advice: Advice
+
+
+def color(i: int) -> QColor:
+    return QColor(COLORS[i % len(COLORS)])
+
+
+def _poly(points) -> QPolygonF:
+    return QPolygonF([QPointF(x, y) for x, y in points])
+
+
+def _font(px: float, bold=True) -> QFont:
+    f = QFont("Segoe UI")
+    f.setPixelSize(max(9, round(px)))
+    f.setBold(bold)
+    return f
+
+
+def _badge(p: QPainter, x, y, r, text, col: QColor):
+    p.setPen(QPen(QColor(0, 0, 0, 230), max(1.5, r * .14)))
+    p.setBrush(col)
+    p.drawEllipse(QPointF(x, y), r, r)
+    p.setFont(_font(r * 1.35))
+    p.setPen(QColor("#101010"))
+    p.drawText(QRectF(x - r, y - r, 2 * r, 2 * r), Qt.AlignCenter, text)
+
+
+def _label(p: QPainter, x, y, text, col: QColor, px):
+    """Подпись по центру точки на тёмной подложке."""
+    f = _font(px)
+    m = QFontMetricsF(f)
+    w, h = m.horizontalAdvance(text) + px * .7, m.height()
+    box = QRectF(x - w / 2, y - h / 2, w, h)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(0, 0, 0, 185))
+    p.drawRoundedRect(box, 3, 3)
+    p.setFont(f)
+    p.setPen(col)
+    p.drawText(box, Qt.AlignCenter, text)
+
+
+def _outline(p, pts, col: QColor, width, fill=0, dash=False):
+    q = _poly(pts)
+    p.setBrush(QColor(col.red(), col.green(), col.blue(), fill) if fill else Qt.NoBrush)
+    p.setPen(QPen(QColor(0, 0, 0, 170), width + 2.5, Qt.SolidLine, Qt.FlatCap, Qt.MiterJoin))
+    if not dash:
+        p.drawPolygon(q)
+        p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(col, width, Qt.DashLine if dash else Qt.SolidLine, Qt.FlatCap, Qt.MiterJoin))
+    p.drawPolygon(q)
+
+
+def _cross(p, x, y, r, col: QColor, width):
+    for c, w in ((QColor(0, 0, 0, 200), width + 2.5), (col, width)):
+        p.setPen(QPen(c, w, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(x - r, y - r), QPointF(x + r, y + r))
+        p.drawLine(QPointF(x - r, y + r), QPointF(x + r, y - r))
+
+
+def paint(p: QPainter, s: Scene, panel: bool = True):
+    p.setRenderHint(QPainter.Antialiasing)
+    b, adv, u = s.board, s.advice, s.board.u
+    line = max(2.0, u * .055)
+
+    for c in adv.blocked:
+        x, y = b.center(c)
+        _cross(p, x, y + u * .02, u * .20, QColor(RED), line)
+    if adv.sacrifice:
+        _outline(p, b.diamond(adv.sacrifice, .84), QColor(VIOLET), line, 40, dash=True)
+        x, y = b.center(adv.sacrifice)
+        _label(p, x, y, "жертва", QColor(VIOLET), u * .19)
+    _architect(p, b, adv, line)
+
+    for n, m in enumerate(adv.moves):
+        col = color(n)
+        _outline(p, b.diamond(m.cell, .88), col, line, 70)
+        x, y = b.center(m.cell)
+        _badge(p, x, y - u * .20, u * .23, str(n + 1), col)
+        _label(p, x, y + u * .27, R.NAMES[m.kind][0], col, u * .19)
+        if m.card < len(s.cards):
+            c = s.cards[m.card]
+            w, h = u * 1.12, u * .98
+            _outline(p, [(c.x, c.y - h), (c.x + w, c.y), (c.x, c.y + h), (c.x - w, c.y)], col, line * 1.4)
+            _badge(p, c.x + w * .80, c.y - h * .55, u * .30, str(n + 1), col)
+    for m in adv.skipped:
+        if m.card < len(s.cards):
+            c = s.cards[m.card]
+            _cross(p, c.x, c.y, u * .38, QColor(RED), line * 1.4)
+    if panel:
+        _panel(p, s)
+
+
+def _architect(p, b: Board, adv: Advice, line):
+    u = b.u
+    x, y = b.center(L.ARCHITECT_SPOT)
+    if adv.architect_ok:
+        _outline(p, b.diamond(L.ARCHITECT_SPOT, .93), QColor(COLORS[0]), line * .8)
+        return
+    _outline(p, b.diamond(L.ARCHITECT_SPOT, .90), QColor(GOLD), line, 45, dash=True)
+    _label(p, x, y, "архитектор сюда", QColor(GOLD), u * .19)
+    if adv.architect:
+        _outline(p, b.diamond(adv.architect, .90), QColor(RED), line)
+        ax, ay = b.center(adv.architect)
+        _label(p, ax, ay + u * .42, "не здесь", QColor(RED), u * .19)
+
+
+def _panel(p, s: Scene):
+    b, adv, u = s.board, s.advice, s.board.u
+    px = max(12.0, u * .235)
+    rows = [(adv.title, QColor("#FFFFFF"), px * 1.12, True)]
+    if adv.architect_ok:
+        rows.append(("Архитектор на месте", color(0), px, True))
+    elif adv.architect:
+        rows.append(("Архитектор не на месте", QColor(RED), px, True))
+    if adv.step > 1:
+        rows.append((f"Край змеи: {adv.progress[0]} из {adv.progress[1]}", QColor("#D8D8D8"), px, False))
+    for n, m in enumerate(adv.moves):
+        rows.append((f"{n + 1}. {R.NAMES[m.kind][1]}: {m.why}", color(n), px, True))
+    for m in adv.skipped:
+        rows.append((f"✕ {R.NAMES[m.kind][1]}: {m.why}", QColor(RED), px, False))
+    rows += [(t, QColor(GOLD), px * .95, False) for t in adv.notes]
+
+    pad, width = px * .7, u * 5.6
+    if s.cards:
+        x0, y0 = s.cards[0].x + u * 1.65, s.cards[0].y - u * 1.7
+    else:
+        x0, y0 = max(b.ox - u * 11, 8), b.oy - u * 10.2
+    y0 = max(y0, 8)
+    flags = Qt.TextWordWrap | Qt.AlignLeft
+    boxes, y = [], y0 + pad
+    for text, col, size, bold in rows:
+        f = _font(size, bold)
+        h = QFontMetricsF(f).boundingRect(QRectF(0, 0, width - 2 * pad, 9999), flags, text).height()
+        boxes.append((QRectF(x0 + pad, y, width - 2 * pad, h + 2), text, col, f))
+        y += h + px * .32
+    p.setPen(QPen(QColor(255, 201, 77, 90), 1))
+    p.setBrush(QColor(8, 8, 10, 215))
+    p.drawRoundedRect(QRectF(x0, y0, width, y - y0 + pad * .6), 6, 6)
+    for box, text, col, f in boxes:
+        p.setFont(f)
+        p.setPen(col)
+        p.drawText(box, flags, text)
+
+
+class Overlay(QWidget):
+    """Прозрачное окно поверх игры: клики проходят насквозь, фокус не забирает."""
+
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                         | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.scene: Scene | None = None
+        self.enabled = True
+        self.veiled = False  # на время снимка в запасном режиме не рисуем ничего
+        self.probe = False  # проверочный квадрат: видит ли захват экрана наше окно
+
+    def set_scene(self, scene):
+        if scene != self.scene:
+            self.scene = scene
+            self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if self.probe:
+            p.fillRect(0, 0, 24, 24, QColor(255, 0, 255))
+        elif self.enabled and self.scene and not self.veiled:
+            paint(p, self.scene)
+        p.end()

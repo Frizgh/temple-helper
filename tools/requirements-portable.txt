@@ -1,0 +1,5 @@
+mss==10.2.0
+numpy==1.26.4
+opencv-python-headless==5.1.0.95
+PySide6-Essentials==6.8.3
+shiboken6==6.8.3

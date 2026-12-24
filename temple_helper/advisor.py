@@ -1,0 +1,342 @@
+"""Советчик: по доске и картам решает, что, куда и в каком порядке ставить.
+
+Шаг 1 — дорога-приманка, пока архитектор не встанет в (5, 3).
+Шаг 2 — «змея» Smithy/Golem Works по внешнему краю, от дальнего угла к входу.
+Шаг 3 — край готов, достраиваем внутреннюю часть до архитектора.
+"""
+from __future__ import annotations
+
+import heapq
+from dataclasses import dataclass, field
+
+from . import layout as L
+from . import rooms as R
+
+LOOKAHEAD = 3   # на сколько клеток можно забежать вперёд, если нужной по порядку карты нет
+AHEAD = True    # лишние Smithy/Golem ставить заготовкой дальше по краю, а не в приманку
+STARTED = 4     # столько комнат змеи — уже не возвращаемся к шагу 1, даже если архитектор ушёл
+AROUND_ARCHITECT = frozenset(R.neighbours(L.ARCHITECT_SPOT))
+
+
+@dataclass(frozen=True)
+class Move:
+    card: int            # индекс карты на экране (сверху вниз)
+    kind: str
+    cell: tuple | None   # None — не ставить
+    why: str
+    fodder: bool = False
+
+
+@dataclass
+class Advice:
+    step: int
+    title: str
+    architect: tuple | None
+    architect_ok: bool
+    moves: list[Move] = field(default_factory=list)   # в порядке установки
+    skipped: list[Move] = field(default_factory=list)
+    blocked: list[tuple] = field(default_factory=list)      # на пути плана стоит не то
+    sacrifice: tuple | None = None                          # какую дорогу снести следующей
+    notes: list[str] = field(default_factory=list)
+    progress: tuple[int, int] = (0, 0)
+
+
+class Advisor:
+    def __init__(self, layout_url: str = L.FINISHED_URL):
+        self.plan = L.decode(layout_url)
+        if self.plan.get(L.ENTRY) != R.PATH:
+            raise ValueError("в раскладке клетка входа (4, 8) должна быть Path")
+        order = L.chain(self.plan)
+        self.chain_pos = {c: i for i, c in enumerate(order)}
+        far = (0, 0)
+        if far not in self.chain_pos:
+            raise ValueError("раскладка не проходит через угол (0, 0)")
+        cut = self.chain_pos[far]
+        rooms = [c for c in order if self.plan[c] != R.PATH]
+        outer = [c for c in rooms if self.chain_pos[c] <= cut]
+        # Первые комнаты у входа стоят на месте дороги: их ставят в самом конце.
+        self.outer = [c for c in reversed(outer) if c not in L.SNAKE_ROAD]
+        self.start = [c for c in outer if c in L.SNAKE_ROAD]
+        self.inner = [c for c in rooms if self.chain_pos[c] > cut]
+        self.inner_set = set(self.inner)
+        self.road_pos = {c: i for i, c in enumerate(L.SNAKE_ROAD)}
+        self.reserved = set(L.LURE_ROAD) | set(self.plan)
+
+    # ---------- общее ----------
+    def advise(self, cells: R.Grid, cards: list[str]) -> Advice:
+        grid = dict(cells)
+        grid.setdefault(L.ENTRY, R.PATH)
+        arch = next((c for c, k in grid.items() if k == R.ARCHITECT), None)
+        ok = arch == L.ARCHITECT_SPOT
+        built = sum(self._built(grid, c) for c in self.outer)
+        if not ok and built < STARTED:
+            step, title = 1, "Шаг 1: ставим архитектора на место"
+        elif built < len(self.outer):
+            step, title = 2, "Шаг 2: змея Smithy / Golem Works"
+        else:
+            step, title = 3, "Шаг 3: достраиваем до архитектора"
+        adv = Advice(step, title, arch, ok, progress=(built, len(self.outer)))
+
+        left = []
+        for i, kind in enumerate(cards):
+            if kind in (R.UNKNOWN, R.REWARD):
+                adv.skipped.append(Move(i, kind, None, "не ставить: награда архитектора или не распознано"))
+            elif kind == R.SACRIFICE:
+                pass  # это не комната, а жертва: клетку покажет adv.sacrifice
+            else:
+                left.append((i, kind))
+        # Жадно: каждый раз лучший ход из оставшихся, дальше считаем его уже сделанным.
+        while left:
+            best = None
+            linked = R.reachable(grid, L.ENTRY)
+            for i, kind in left:
+                for prio, cell, why, fodder in self._options(grid, kind, step):
+                    if not any(n in linked and R.connects(kind, grid[n]) for n in R.neighbours(cell)):
+                        continue  # опора оторвана от входа: сначала чиним дорогу
+                    key = (prio, i)
+                    if best is None or key < best[0]:
+                        best = (key, Move(i, kind, cell, why, fodder))
+            if best is None:
+                break
+            move = best[1]
+            adv.moves.append(move)
+            grid[move.cell] = move.kind
+            left = [(i, k) for i, k in left if i != move.card]
+        adv.skipped += [Move(i, k, None, "некуда поставить без вреда змее") for i, k in left]
+        adv.skipped.sort(key=lambda m: m.card)
+
+        self._diagnose(adv, dict(cells) | {L.ENTRY: R.PATH}, cards)
+        return adv
+
+    def _built(self, grid, cell) -> bool:
+        return R.same_card(grid.get(cell, R.EMPTY), self.plan[cell])
+
+    def _options(self, grid, kind, step):
+        """Варианты (приоритет, клетка, пояснение, приманка?) для одной карты; меньше — важнее."""
+        if step == 1:
+            if kind == R.PATH:
+                c = self._next_road(grid, L.LURE_ROAD)
+                if c:
+                    yield (1, 0), c, "дорога под архитектора" if c in L.LURE_ROAD else "обход занятой клетки", False
+        else:
+            if kind == R.PATH:
+                c = self._next_road(grid, self._needed_road(grid))
+                if c:
+                    yield (1, 0), c, "дорога к змее" if c in self.road_pos else "обход занятой клетки", False
+            else:
+                yield from self._snake(grid, kind)
+        yield from self._fodder(grid, kind)
+
+    # ---------- змея ----------
+    def _front(self, grid) -> int:
+        """Сколько клеток края от дальнего угла уже освоено (мелкие дырки не считаются концом)."""
+        front = 0
+        for i, c in enumerate(self.outer):
+            if i > front + LOOKAHEAD:
+                break
+            if self._built(grid, c):
+                front = i + 1
+        return front
+
+    def _gap(self, grid) -> int:
+        """Первая дырка, за которой к дальнему углу есть построенный кусок (ему нужна дорога)."""
+        done = [self._built(grid, c) for c in self.outer]
+        if all(done):
+            return len(done)
+        return next((i for i in range(1, len(done)) if done[i - 1] and not done[i]), 0)
+
+    def _snake(self, grid, kind):
+        gap, front = self._gap(grid), self._front(grid)
+        for i, c in enumerate(self.outer[:front + LOOKAHEAD]):
+            if self._built(grid, c):
+                continue
+            if R.same_card(kind, self.plan[c]) and R.can_place(grid, c, kind) and self._clean(grid, c, kind, True):
+                yield (0, i), c, f"змея, комната {i + 1} из {len(self.outer)}", False
+                break
+        if AHEAD:
+            for i, c in enumerate(self.outer[front + LOOKAHEAD:], front + LOOKAHEAD):
+                if (R.same_card(kind, self.plan[c]) and R.can_place(grid, c, kind)
+                        and self._clean(grid, c, kind, True)):
+                    yield (4, i), c, "змея, заготовка впереди", False
+                    break
+        # Внутренняя часть растёт от дальнего угла, у входа — навстречу от края; только впритык к готовой.
+        if gap > 1:
+            for i, c in enumerate(self.inner):
+                if self._built(grid, c):
+                    continue
+                if (R.same_card(kind, self.plan[c]) and R.can_place(grid, c, kind)
+                        and self._clean(grid, c, kind, False)):
+                    yield (2, i), c, "внутренняя часть змеи", False
+                break
+        if gap == len(self.outer):
+            for i, c in enumerate(reversed(self.start)):
+                if self._built(grid, c):
+                    continue
+                if (R.same_card(kind, self.plan[c]) and R.can_place(grid, c, kind)
+                        and self._clean(grid, c, kind, True)):
+                    yield (3, i), c, "начало змеи у входа", False
+                break
+
+    def _clean(self, grid, cell, kind, road_ok) -> bool:
+        """Новая комната должна соединиться только с соседями по цепочке (и с дорогой, где это нужно)."""
+        pos = self.chain_pos[cell]
+        for n in R.neighbours(cell):
+            k = grid.get(n, R.EMPTY)
+            if not R.connects(kind, k):
+                continue
+            if abs(self.chain_pos.get(n, -9) - pos) == 1 and (k == R.PATH or self._built(grid, n)):
+                continue
+            if road_ok and k == R.PATH and n in self.road_pos:
+                continue
+            if k == R.ARCHITECT and pos == len(self.chain_pos) - 1:
+                continue
+            return False
+        return True
+
+    # ---------- дорога ----------
+    def _needed_road(self, grid) -> list:
+        """Часть дороги, без которой построенный кусок змеи останется без связи со входом."""
+        gap = self._gap(grid)
+        if gap == len(self.outer):
+            # Концовка: держим связь со входом, пока на её место не встали первые комнаты.
+            return [] if any(self._built(grid, c) for c in self.start) else L.SNAKE_ROAD[:4]
+        if gap == 0:
+            return L.SNAKE_ROAD
+        for c in self.outer[gap - 1:]:
+            touch = [self.road_pos[n] for n in R.neighbours(c) if n in self.road_pos]
+            if touch:
+                return L.SNAKE_ROAD[:max(touch) + 1]
+        return []
+
+    def _spare_road(self, grid):
+        """Самая дальняя ненужная дорога, после удаления которой ничего не повиснет."""
+        need = len(self._needed_road(grid))
+        linked = R.reachable(grid, L.ENTRY)
+        for c in reversed(L.SNAKE_ROAD[need:]):
+            if grid.get(c) != R.PATH or self.plan.get(c) == R.PATH or c not in linked:
+                continue
+            if len(R.reachable(grid, L.ENTRY, without=c)) == len(linked) - 1:
+                return c
+        return None
+
+    @staticmethod
+    def _network(grid) -> set:
+        """Дороги, связанные со входом через дороги."""
+        seen, todo = {L.ENTRY}, [L.ENTRY]
+        while todo:
+            for n in R.neighbours(todo.pop()):
+                if n not in seen and grid.get(n) == R.PATH:
+                    seen.add(n)
+                    todo.append(n)
+        return seen
+
+    def _next_road(self, grid, wanted):
+        """Клетка, куда положить следующую дорогу, с обходом занятых."""
+        net = self._network(grid)
+        for goal in wanted:
+            if goal in net or grid.get(goal, R.EMPTY) not in (R.EMPTY, R.PATH):
+                continue  # уже есть или занята комнатой — идём к следующей
+            step = self._route(grid, net, goal)
+            if step:
+                return step
+        return None
+
+    def _route(self, grid, net, goal):
+        """Дешёвый путь от сети дорог к goal; возвращает его первую пустую клетку."""
+        heap = [(0, c, None) for c in sorted(net)]
+        done = set()
+        while heap:
+            cost, c, first = heapq.heappop(heap)
+            if c in done:
+                continue
+            done.add(c)
+            if c == goal:
+                return first
+            for n in R.neighbours(c):
+                k = grid.get(n, R.EMPTY)
+                if n in done or k not in (R.EMPTY, R.PATH) or n == L.ARCHITECT_SPOT:
+                    continue
+                if k == R.EMPTY and n in AROUND_ARCHITECT:
+                    continue  # рядом с архитектором должно быть пусто
+                # обход лучше вести понизу у входа: эти клетки змее понадобятся последними
+                price = (0 if k == R.PATH else 1 if n in self.road_pos else 2 if n[1] == 8
+                         else 6 if n[0] == 8 or n[1] == 0 else 5)
+                heapq.heappush(heap, (cost + price, n, first or (n if k == R.EMPTY else None)))
+        return None
+
+    # ---------- приманка ----------
+    def _fodder(self, grid, kind):
+        """Слева от входа, не соединяясь со змеёй и её дорогой."""
+        best = None
+        # Пока змея далека от внутренней части, та тоже годится под временную приманку.
+        spare = L.FODDER_SPARE if self._front(grid) < len(self.outer) // 2 else []
+        for i, c in enumerate(L.FODDER_ZONE + spare):
+            if not R.can_place(grid, c, kind):
+                continue
+            links, bad = 0, int(c in self.inner_set)
+            for n in R.neighbours(c):
+                k = grid.get(n, R.EMPTY)
+                if n != L.ENTRY and n in self.reserved:
+                    if n in self.inner_set and k != R.EMPTY and not self._attached(grid, n):
+                        pass  # сосед — такая же временная приманка
+                    elif R.connects(kind, k if k != R.EMPTY else self.plan.get(n, R.PATH)):
+                        # с пустой клеткой внутренней части можно соседствовать временно: до неё далеко
+                        bad = max(bad, 1 if k == R.EMPTY and n in self.inner_set else 2)
+                links += R.connects(kind, k)
+            if bad == 2:
+                continue
+            if kind == R.PATH:
+                opens = sum(grid.get(n, R.EMPTY) == R.EMPTY and n in L.FODDER_ZONE
+                            and not any(grid.get(m) == R.PATH for m in R.neighbours(n))
+                            for n in R.neighbours(c))
+                # дорога, открывающая новые места, — раньше комнат; тупиковая — после них
+                rank = (bad, 0 if opens else 2, L.BAIT_ROAD.index(c) if c in L.BAIT_ROAD else 9, i)
+            else:
+                rank = (bad, 1, (c in L.BAIT_ROAD) * 2 + (links != 1), i)
+            if best is None or rank < best[0]:
+                best = (rank, c)
+        if best:
+            why = "приманка слева от входа" + (" (временно)" if best[0][0] else "")
+            yield (8, *map(int, best[0])), best[1], why, True
+
+    def _attached(self, grid, cell) -> bool:
+        """Клетка внутренней части уже настоящая: цепочка до неё от дальнего угла собрана."""
+        return all(self._built(grid, c) for c in self.inner[:self.inner.index(cell) + 1])
+
+    # ---------- пояснения ----------
+    def _diagnose(self, adv: Advice, grid, cards):
+        if adv.step == 1:
+            for c in L.LURE_ROAD:
+                if grid.get(c, R.EMPTY) not in (R.EMPTY, R.PATH, R.ARCHITECT):
+                    adv.blocked.append(c)
+            adv.blocked += sorted(c for c in AROUND_ARCHITECT if c in grid and grid[c] != R.ARCHITECT)
+            if all(grid.get(c) in (R.PATH, R.ARCHITECT) for c in L.LURE_ROAD):
+                adv.notes.append("Дорога готова: проходи храм, пока архитектор не встанет в отмеченную клетку")
+            if adv.architect is None:
+                adv.notes.append("Архитектора на поле не видно")
+        else:
+            gap, front = self._gap(grid), self._front(grid)
+            if not adv.architect_ok:
+                adv.notes.append("Архитектор не в клетке (5, 3), но змея уже начата — продолжаем её")
+            for c in self.outer + (self.inner if adv.step == 3 else []):
+                k = grid.get(c, R.EMPTY)
+                if k in (R.EMPTY, R.ARCHITECT) or self._built(grid, c):
+                    continue
+                if k == R.PATH and c in self.road_pos:
+                    continue  # дорога шага 2 ещё нужна или исчезнет сама
+                adv.blocked.append(c)
+            if gap:
+                adv.sacrifice = self._spare_road(grid)
+            missing = [i for i, c in enumerate(self.outer) if not self._built(grid, c)]
+            if missing:
+                nxt = self.outer[next((i for i in missing if i >= min(gap, front)), missing[0])]
+                adv.notes.append(f"Дальше по порядку нужна {R.NAMES[self.plan[nxt]][1]}")
+                if nxt in ((7, 0), (8, 0), (8, 1)):
+                    adv.notes.append("Угол — самое трудное место: ставь Smithy и Golem Works вместе, прибереги медальон")
+            else:
+                adv.notes.append("Край готов. Концовку сверяй с видео из гайда, чтобы не сломать храм")
+        if R.SACRIFICE in cards or R.ALTAR in grid.values():
+            if adv.sacrifice:
+                adv.notes.append("Sacrificial Chamber: жертвуй отмеченную дорогу")
+        if adv.blocked:
+            adv.notes.append("Клетки с крестом заняты не тем: их должна снести дестабилизация")

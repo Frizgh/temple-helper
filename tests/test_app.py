@@ -1,0 +1,94 @@
+"""Живой цикл целиком с подставным экраном: поток, сигналы, рисование, закрытие храма."""
+import os
+import time
+import unittest
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+
+from temple_helper import app as A
+from temple_helper import layout as L
+from temple_helper import rooms as R
+from tests import scenes as S
+
+
+class FakeGrabber:
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+
+    def rect(self):
+        h, w = self.frame.shape[:2]
+        return 0, 0, w, h
+
+    def grab(self, rect):
+        return self.frame
+
+
+class PipelineTest(unittest.TestCase):
+    def test_change_in_far_corner_is_noticed(self):
+        """Клетка (8, 0) — самая правая: раньше она выпадала из области слежения."""
+        grid = {c: R.PATH for c in L.SNAKE_ROAD} | {L.ARCHITECT_SPOT: R.ARCHITECT, (7, 0): R.GOLEM}
+        pipe, now = A.Pipeline(), 0.0
+        for cells, hand in ((grid, [R.SMITHY, R.PATH]), (grid | {(8, 0): R.SMITHY}, [R.SMITHY, R.PATH])):
+            frame = S.full_screen(cells, hand)
+            for _ in range(2):
+                now += .01
+                pipe.step(frame, now)
+        self.assertEqual(pipe.tracker.cells.get((8, 0)), R.SMITHY)
+
+
+class AppTest(unittest.TestCase):
+    def wait(self, cond, sec=12):
+        end = time.time() + sec
+        while time.time() < end:
+            self.qt.processEvents()
+            if cond():
+                return True
+            time.sleep(.01)
+        return False
+
+    def test_full_cycle(self):
+        self.qt = A.QApplication.instance() or A.QApplication([])
+        grid = {c: R.PATH for c in L.SNAKE_ROAD} | {L.ARCHITECT_SPOT: R.ARCHITECT}
+        FakeGrabber.frame = S.full_screen(grid, [R.GOLEM, R.PATH, R.SMITHY])
+        with mock.patch.object(A.capture, "Grabber", FakeGrabber), mock.patch.object(A, "load_config", dict), \
+                mock.patch.object(A.CONFIG.__class__, "write_text"):
+            ctl = A.Controller(self.qt)
+            try:
+                self.assertTrue(self.wait(lambda: ctl.window.scene), "подсказка не появилась")
+                moves = ctl.window.scene.advice.moves
+                self.assertEqual([m.cell for m in moves[:2]], [(1, 0), (0, 0)])
+                img = ctl.window.grab().toImage()
+                x, y = ctl.window.scene.board.diamond((1, 0), .88)[1]
+                near = {img.pixelColor(int(x) + dx, int(y)).name() for dx in range(-6, 3)}
+                self.assertIn("#3dff6e", near, "клетка первого хода не зелёная")
+                # поставили Golem Works — совет пересчитан
+                FakeGrabber.frame = S.full_screen(grid | {(1, 0): R.GOLEM}, [R.PATH, R.SMITHY])
+                self.assertTrue(self.wait(lambda: ctl.window.scene and ctl.window.scene.advice.progress[0] == 1))
+                self.assertEqual(ctl.window.scene.advice.moves[0].cell, (0, 0))
+                # закрыли экран храма — подсказки исчезли
+                FakeGrabber.frame = np.zeros((1080, 1920, 3), np.uint8)
+                self.assertTrue(self.wait(lambda: ctl.window.scene is None), "подсказка не исчезла")
+                # запасной режим: снимок только после подтверждения, что окно спрятано
+                ctl.worker.blink = True
+                veiled = []
+                real = FakeGrabber.grab
+
+                def grab(me, rect):
+                    veiled.append(ctl.window.veiled)
+                    return real(me, rect)
+
+                with mock.patch.object(FakeGrabber, "grab", grab):
+                    FakeGrabber.frame = S.full_screen(grid, [R.GOLEM, R.PATH, R.SMITHY])
+                    self.assertTrue(self.wait(lambda: ctl.window.scene))
+                    veiled.clear()
+                    self.assertTrue(self.wait(lambda: len(veiled) >= 2))
+                    self.assertEqual(set(veiled), {True})
+            finally:
+                ctl.stop()
+            self.assertTrue(ctl.worker.isFinished())
+
+
+if __name__ == "__main__":
+    unittest.main()
